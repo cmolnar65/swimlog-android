@@ -25,6 +25,9 @@ class ContractTest {
         assertEquals("cycling", HealthMapper.activity(ExerciseSessionRecord.EXERCISE_TYPE_BIKING)?.first)
         assertEquals("cycling", HealthMapper.activity(ExerciseSessionRecord.EXERCISE_TYPE_BIKING_STATIONARY)?.first)
         assertEquals("indoor", HealthMapper.activity(ExerciseSessionRecord.EXERCISE_TYPE_BIKING_STATIONARY)?.second)
+        assertEquals("hiking", HealthMapper.activity(ExerciseSessionRecord.EXERCISE_TYPE_HIKING)?.first)
+        assertEquals("indoor_rowing", HealthMapper.activity(ExerciseSessionRecord.EXERCISE_TYPE_ROWING_MACHINE)?.first)
+        assertEquals("indoor", HealthMapper.activity(ExerciseSessionRecord.EXERCISE_TYPE_ROWING_MACHINE)?.second)
         assertEquals(null, HealthMapper.activity(Int.MAX_VALUE))
     }
 

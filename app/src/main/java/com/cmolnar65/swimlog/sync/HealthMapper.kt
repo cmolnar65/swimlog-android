@@ -339,6 +339,8 @@ object HealthMapper {
         ExerciseSessionRecord.EXERCISE_TYPE_WALKING -> "walking" to null
         ExerciseSessionRecord.EXERCISE_TYPE_BIKING -> "cycling" to null
         ExerciseSessionRecord.EXERCISE_TYPE_BIKING_STATIONARY -> "cycling" to "indoor"
+        ExerciseSessionRecord.EXERCISE_TYPE_HIKING -> "hiking" to null
+        ExerciseSessionRecord.EXERCISE_TYPE_ROWING_MACHINE -> "indoor_rowing" to "indoor"
         else -> null
     }
 
