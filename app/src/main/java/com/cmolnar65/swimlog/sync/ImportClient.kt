@@ -1,5 +1,6 @@
 package com.cmolnar65.swimlog.sync
 
+import com.cmolnar65.swimlog.account.SwimLogSite
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
@@ -20,7 +21,7 @@ data class SyncSummary(
 
 class ImportClient(private val json: Json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }) {
     suspend fun send(endpoint: String, token: String, batch: ImportBatch): SyncSummary {
-        if (!endpoint.equals("https://cmolnar.com", ignoreCase = true)) {
+        val origin = runCatching { SwimLogSite.normalize(endpoint) }.getOrElse {
             throw SyncRequestValidationException(SyncRequestIssue.INVALID_SITE)
         }
         if (batch.workouts.any { it.heartRateSamples.size > 2000 }) {
@@ -29,7 +30,7 @@ class ImportClient(private val json: Json = Json { ignoreUnknownKeys = true; enc
         val requests = buildRequests(batch)
         var added = 0; var duplicates = 0; var conflicts = 0; var rejected = 0; var retryable = false
         requests.forEach { request ->
-            val result = post(endpoint, token, request)
+            val result = post(origin, token, request)
             (result.results.workouts + result.results.measurements).forEach { outcome -> when (outcome.status) {
                 "added" -> added++
                 "duplicate" -> duplicates++

@@ -14,7 +14,7 @@ internal object SyncFailureMessage {
             else -> "Swim Log rejected the request (HTTP ${failure.httpStatus})."
         }
         is SyncRequestValidationException -> when (failure.issue) {
-            SyncRequestIssue.INVALID_SITE -> "The saved site is invalid. Use https://cmolnar.com."
+            SyncRequestIssue.INVALID_SITE -> "The saved site is invalid. Enter the main WordPress site using HTTPS."
             SyncRequestIssue.TOO_MANY_HEART_RATE_SAMPLES -> "A workout exceeds Swim Log's 2,000 heart-rate-sample limit. No records were sent; samples were not trimmed."
             SyncRequestIssue.RECORD_TOO_LARGE -> "A workout import exceeds Swim Log's request-size limit. No records were sent."
         }

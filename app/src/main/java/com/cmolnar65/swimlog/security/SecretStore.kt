@@ -1,5 +1,6 @@
 package com.cmolnar65.swimlog.security
 
+import com.cmolnar65.swimlog.account.SwimLogSite
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -21,11 +22,7 @@ class SecretStore(context: Context) {
     }
 
     fun saveEndpoint(endpoint: String) {
-        val uri = java.net.URI(endpoint.trim())
-        require(uri.scheme?.equals("https", ignoreCase = true) == true && uri.host?.equals("cmolnar.com", ignoreCase = true) == true && uri.userInfo == null && (uri.port == -1 || uri.port == 443) && uri.path in listOf("", "/") && uri.query == null && uri.fragment == null) {
-            "Use the official https://cmolnar.com site"
-        }
-        prefs.edit().putString("endpoint", "https://cmolnar.com").apply()
+        prefs.edit().putString("endpoint", SwimLogSite.normalize(endpoint)).apply()
     }
 
     fun saveToken(token: String) {
@@ -64,6 +61,8 @@ class SecretStore(context: Context) {
     fun authorizationIsIncrementalHealthConnect(): Boolean = prefs.getBoolean("authorization_incremental_hc", false)
 
     fun endpoint(): String? = prefs.getString("endpoint", null)
+
+    fun clearEndpoint() { prefs.edit().remove("endpoint").apply() }
 
     fun token(): String? {
         return decrypt("token_iv", "token_ciphertext")

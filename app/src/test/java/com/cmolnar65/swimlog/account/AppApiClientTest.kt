@@ -35,6 +35,16 @@ class AppApiClientTest {
         assertEquals("PATCH", fake.getRequestProperty("X-HTTP-Method-Override"))
     }
 
+    @Test fun accountRequestsUseTheConfiguredWordPressSite() = runBlocking {
+        var requestedUrl: URL? = null
+        val fake = RecordingConnection(URL("https://swim.example.org/wp-json/swimlog/v1/me"), "{}")
+        val client = AppApiClient { url -> requestedUrl = url; fake }
+
+        client.get("https://swim.example.org/", "slapi_token", "me")
+
+        assertEquals("https://swim.example.org/wp-json/swimlog/v1/me", requestedUrl.toString())
+    }
+
     private class RecordingConnection(url: URL, private val response: String) : HttpURLConnection(url) {
         val body = ByteArrayOutputStream()
         var disconnected = false

@@ -31,7 +31,7 @@ internal object AppApiAuthorizationProtocol {
     private const val TOKEN_PATTERN = "slapi_[0-9]{1,20}_[A-Za-z0-9_-]{43}"
 
     fun createRequest(site: String, incrementalHealthConnect: Boolean = false, random: SecureRandom = SecureRandom()): AppAuthorizationRequest {
-        require(site == "https://cmolnar.com") { "Use the official https://cmolnar.com site" }
+        val origin = SwimLogSite.normalize(site)
         val verifier = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(random::nextBytes))
         val state = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(random::nextBytes))
         val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(
@@ -48,7 +48,7 @@ internal object AppApiAuthorizationProtocol {
         )
         if (incrementalHealthConnect) parameters["scope"] = "health_connect:write"
         val query = parameters.entries.joinToString("&") { (k, v) -> "${encode(k)}=${encode(v)}" }
-        return AppAuthorizationRequest(AppAuthorizationAttempt(state, verifier), "$site/wp-admin/admin.php?$query")
+        return AppAuthorizationRequest(AppAuthorizationAttempt(state, verifier), "$origin/wp-admin/admin.php?$query")
     }
 
     fun parseCallback(rawUri: String, expectedState: String): AppAuthorizationCallback {
@@ -104,8 +104,8 @@ internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.
         request(site, "/wp-json/swimlog/v1/me/health-connect-access", "DELETE", null, token)
 
     private suspend fun request(site: String, path: String, method: String, body: String?, bearer: String?): String = withContext(Dispatchers.IO) {
-        if (site != "https://cmolnar.com") throw AppApiRequestException()
-        val connection = open(URL(site + path))
+        val origin = runCatching { SwimLogSite.normalize(site) }.getOrElse { throw AppApiRequestException() }
+        val connection = open(URL(origin + path))
         try {
             // Android's HttpURLConnection does not consistently expose PATCH. WordPress REST
             // accepts the standard method-override header on a JSON POST request.

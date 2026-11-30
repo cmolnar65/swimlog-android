@@ -18,6 +18,12 @@ class AppApiAuthorizationProtocolTest {
         assertFalse(request.url.contains(request.pending.verifier))
     }
 
+    @Test fun authorizationCanTargetAnotherConfiguredWordPressSite() {
+        val request = AppApiAuthorizationProtocol.createRequest("https://swim.example.org/")
+        assertEquals("swim.example.org", URL(request.url).host)
+        assertFalse(runCatching { AppApiAuthorizationProtocol.createRequest("http://swim.example.org") }.isSuccess)
+    }
+
     @Test fun incrementalAuthorizationRequestsOnlyHealthConnectAndReturnsSameAccount() {
         val request = AppApiAuthorizationProtocol.createRequest("https://cmolnar.com", incrementalHealthConnect = true)
         assertTrue(request.url.contains("scope=health_connect%3Awrite"))
