@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 10598)
-Total output lines: 769
-
 package com.cmolnar65.swimlog
 
 import android.content.Intent
@@ -303,7 +300,186 @@ class MainActivity : ComponentActivity() {
 
     private fun bottomNavigation(): View {
         val nav = LinearLayout(this).apply {
-      …2598 tokens truncated…  }
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(WHITE)
+            elevation = dp(8).toFloat()
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        listOf(Tab.HOME to "Home", Tab.SETTINGS to "Settings").forEach { (tab, label) ->
+            val button = TextView(this).apply {
+                text = if (tab == currentTab) "●  $label" else label
+                gravity = Gravity.CENTER
+                textSize = 14f
+                setTextColor(if (tab == currentTab) BLUE else MUTED)
+                setPadding(dp(28), dp(10), dp(28), dp(10))
+                setOnClickListener { if (tab != currentTab) showScreen(tab) }
+            }
+            nav.addView(button, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        return nav
+    }
+
+    private fun header(title: String, subtitle: String): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setBackgroundColor(NAVY)
+        setPadding(dp(20), dp(22), dp(20), dp(22))
+        addView(TextView(this@MainActivity).apply { text = title; textSize = 24f; setTypeface(null, Typeface.BOLD); setTextColor(WHITE) })
+        addView(TextView(this@MainActivity).apply { text = subtitle; textSize = 13f; setTextColor(0xFFD5E8F8.toInt()); setPadding(0, dp(4), 0, 0) })
+    }
+
+    private fun card() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(18), dp(16), dp(18), dp(18))
+        background = GradientDrawable().apply { setColor(WHITE); cornerRadius = dp(18).toFloat(); setStroke(dp(1), BORDER) }
+    }
+
+    private fun cardParams() = LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(16), dp(10), dp(16), dp(4)) }
+    private fun matchWidth() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+    private fun title(value: String) = TextView(this).apply { text = value; textSize = 17f; setTypeface(null, Typeface.BOLD); setTextColor(NAVY); setPadding(0, dp(4), 0, dp(5)) }
+    private fun body(value: String) = TextView(this).apply { text = value; textSize = 14f; setTextColor(TEXT); setPadding(0, dp(3), 0, dp(5)) }
+    private fun sectionLabel(value: String) = TextView(this).apply { text = value; textSize = 11f; setTypeface(null, Typeface.BOLD); setTextColor(BLUE); setPadding(0, 0, 0, dp(5)) }
+    private fun separator() = View(this).apply { setBackgroundColor(BORDER); layoutParams = LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(10); bottomMargin = dp(10) } }
+
+    private fun actionButton(label: String, action: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(WHITE)
+        backgroundTintList = android.content.res.ColorStateList.valueOf(BLUE)
+        setOnClickListener { action() }
+    }
+
+    private fun horizontal(build: LinearLayout.() -> Unit) = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; build() }
+
+    private fun toggleRow(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(8), 0, dp(8))
+        addView(TextView(this@MainActivity).apply { text = label; textSize = 14f; setTextColor(TEXT) }, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(Switch(this@MainActivity).apply {
+            isChecked = checked; isEnabled = enabled
+            setOnCheckedChangeListener { _: CompoundButton, value: Boolean -> if (!updatingSettings) onChange(value) }
+        })
+    }
+
+    private fun addUnitSelector(container: LinearLayout, label: String, key: String, current: String, options: List<String>) {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(5), 0, dp(5)) }
+        row.addView(TextView(this).apply { text = label; textSize = 14f; setTextColor(TEXT) }, LinearLayout.LayoutParams(0, -2, 1f))
+        val labels = options.map(::unitLabel)
+        val spinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, labels)
+            isEnabled = secretStore.isAppToken() && dashboard != null
+            setSelection(options.indexOf(current).coerceAtLeast(0))
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    if (!updatingSettings && options[position] != current) saveUnits(mapOf(key to options[position]))
+                }
+            }
+        }
+        row.addView(spinner, LinearLayout.LayoutParams(dp(130), -2))
+        container.addView(row)
+    }
+
+    private fun addStatus() {
+        if (statusText.isBlank()) return
+        status = TextView(this).apply { text = statusText; setTextColor(TEXT); textSize = 13f; setPadding(dp(20), dp(12), dp(20), dp(12)) }
+        page.addView(status, cardParams())
+    }
+
+    private fun refreshCurrentScreen() {
+        if (::page.isInitialized) showScreen(currentTab)
+    }
+
+    private fun loadDashboard() {
+        if (dashboardLoading) return
+        dashboardLoading = true
+        lifecycleScope.launch {
+            try {
+                val site = secretStore.endpoint() ?: throw AppApiRequestException()
+                val token = secretStore.token() ?: run { dashboardLoading = false; return@launch }
+                val meRaw = appApi.get(site, token, "me")
+                val (name, zoneAndUnits) = DashboardResponseParser.parseMe(meRaw)
+                val (zone, units) = zoneAndUnits
+                val today = LocalDate.now(zone)
+                val start = today.minusDays(30)
+                val me = Json.parseToJsonElement(meRaw).jsonObject
+                configuredWeekStart = when (me["preferences"]?.jsonObject?.get("calendar_first_day")?.toString()?.trim('"')) {
+                    "monday" -> DayOfWeek.MONDAY
+                    "saturday" -> DayOfWeek.SATURDAY
+                    else -> DayOfWeek.SUNDAY
+                }
+                val land = me["capabilities"]?.jsonObject?.get("land_activities")?.toString() == "true"
+                val workoutRows = mutableListOf<DashboardWorkout>()
+                var pageNumber = 1
+                while (pageNumber <= 10) {
+                    val path = "workouts?date_from=$start&date_to=$today&per_page=100&page=$pageNumber" + if (land) "&include_land=1" else ""
+                    val raw = appApi.get(site, token, path)
+                    val rows = DashboardResponseParser.parseWorkouts(raw, zone)
+                    workoutRows += rows
+                    val pagination = Json.parseToJsonElement(raw).jsonObject
+                    val pages = pagination["pages"]?.toString()?.toIntOrNull() ?: pageNumber
+                    if (pageNumber >= pages || rows.isEmpty()) break
+                    pageNumber++
+                }
+                val upcomingRaw = appApi.get(site, token, "planned-workouts?start=$today&end=${today.plusDays(15)}")
+                val planned = DashboardResponseParser.parsePlanned(upcomingRaw)
+                dashboard = DashboardData(name, zone, units, workoutRows, planned)
+                statusText = ""
+                if (currentTab == Tab.HOME) renderDashboard() else if (currentTab == Tab.SETTINGS) renderSettings()
+            } catch (_: AppApiNetworkException) {
+                dashboardLoading = false
+                statusText = "Could not reach Swim Log. Check your connection and try again."
+                if (currentTab == Tab.HOME) renderDashboard() else if (currentTab == Tab.SETTINGS) renderSettings()
+            } catch (failure: AppApiRequestException) {
+                dashboardLoading = false
+                statusText = if (failure.status == 403) "Swim Log access is unavailable. Check REST API Access in your Swim Log account settings." else "Could not load your dashboard. Try again later."
+                if (currentTab == Tab.HOME) renderDashboard() else if (currentTab == Tab.SETTINGS) renderSettings()
+            } catch (_: Exception) {
+                dashboardLoading = false
+                statusText = "Could not load your dashboard. Try again later."
+                if (currentTab == Tab.HOME) renderDashboard() else if (currentTab == Tab.SETTINGS) renderSettings()
+            }
+            dashboardLoading = false
+        }
+    }
+
+    private fun startAuthorization(incremental: Boolean) {
+        val savedSite = secretStore.endpoint()
+        if (savedSite == null) {
+            if (incremental) {
+                statusText = "Connect your Swim Log account first."
+                refreshCurrentScreen()
+            } else promptForSite()
+            return
+        }
+        try {
+            val site = savedSite
+            if (incremental && !secretStore.isAppToken()) {
+                statusText = "Connect your Swim Log account first."
+                refreshCurrentScreen()
+                return
+            }
+            val request = AppApiAuthorizationProtocol.createRequest(site, incremental)
+            secretStore.saveAuthorizationAttempt(request.pending.state, request.pending.verifier, incremental)
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(request.url)))
+            statusText = if (incremental) "Approve Health Connect upload in your browser to keep this account connection." else "Sign in to Swim Log in your browser and authorize the app."
+            refreshCurrentScreen()
+        } catch (_: Exception) {
+            secretStore.clearAuthorizationAttempt()
+            statusText = "Could not open secure Swim Log sign-in. Try again."
+            refreshCurrentScreen()
+        }
+    }
+
+    private fun promptForSite() {
+        val input = EditText(this).apply {
+            hint = "https://your-wordpress-site.com"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            singleLine = true
+            setText(secretStore.endpoint().orEmpty())
+        }
         val dialog = AlertDialog.Builder(this)
             .setTitle("Main WordPress site")
             .setMessage("Enter the HTTPS address where the Swim Log plugin is installed.")
