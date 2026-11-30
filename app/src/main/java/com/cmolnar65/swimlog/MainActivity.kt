@@ -477,7 +477,7 @@ class MainActivity : ComponentActivity() {
         val input = EditText(this).apply {
             hint = "https://your-wordpress-site.com"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            singleLine = true
+            isSingleLine = true
             setText(secretStore.endpoint().orEmpty())
         }
         val dialog = AlertDialog.Builder(this)
