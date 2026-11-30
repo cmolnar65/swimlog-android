@@ -168,7 +168,14 @@ class MainActivity : ComponentActivity() {
 
     private fun renderDashboard() {
         page.removeAllViews()
-        page.addView(header(dashboard?.let { "Hi, ${it.displayName}" } ?: "Swim Log", "Your training at a glance"))
+        page.addView(header("Dashboard"))
+        dashboard?.let { page.addView(TextView(this).apply {
+            text = "Good ${if (java.time.LocalTime.now().hour < 12) "morning" else if (java.time.LocalTime.now().hour < 17) "afternoon" else "evening"}, ${it.displayName}"
+            textSize = 23f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(NAVY)
+            setPadding(dp(20), dp(18), dp(20), dp(4))
+        }) }
         val token = secretStore.token()
         if (!secretStore.isAppToken()) {
             val card = card()
@@ -202,7 +209,7 @@ class MainActivity : ComponentActivity() {
     private fun renderSettings() {
         page.removeAllViews()
         if (secretStore.isAppToken() && dashboard == null && statusText.isBlank()) loadDashboard()
-        page.addView(header("Settings", "Account, sync, and display preferences"))
+        page.addView(header("Settings"))
 
         val account = card()
         account.addView(sectionLabel("ACCOUNT"))
@@ -266,7 +273,7 @@ class MainActivity : ComponentActivity() {
 
     private fun renderCalendar() {
         page.removeAllViews()
-        page.addView(header("Calendar", "Your workouts and plans"))
+        page.addView(header("Calendar"))
         if (!secretStore.isAppToken()) {
             val connect = card()
             connect.addView(title("Connect your Swim Log account"))
@@ -316,7 +323,7 @@ class MainActivity : ComponentActivity() {
 
     private fun renderWorkouts() {
         page.removeAllViews()
-        page.addView(header("Workouts", "Your recorded sessions"))
+        page.addView(header("Workouts"))
         if (!secretStore.isAppToken()) {
             val connect = card()
             connect.addView(title("Connect your Swim Log account"))
@@ -713,12 +720,60 @@ class MainActivity : ComponentActivity() {
         else -> R.drawable.ic_workout_generic
     }
 
-    private fun header(title: String, subtitle: String): View = LinearLayout(this).apply {
+    private fun header(title: String): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setBackgroundColor(NAVY)
-        setPadding(dp(20), dp(22), dp(20), dp(22))
-        addView(TextView(this@MainActivity).apply { text = title; textSize = 24f; setTypeface(null, Typeface.BOLD); setTextColor(WHITE) })
-        addView(TextView(this@MainActivity).apply { text = subtitle; textSize = 13f; setTextColor(0xFFD5E8F8.toInt()); setPadding(0, dp(4), 0, 0) })
+        background = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(0xFF073A75.toInt(), 0xFF062F62.toInt()),
+        )
+        setPadding(dp(16), dp(3), dp(16), 0)
+        addView(horizontal {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_swimmer_mark)
+                contentDescription = null
+            }, LinearLayout.LayoutParams(dp(42), dp(32)).apply { rightMargin = dp(8) })
+            addView(TextView(this@MainActivity).apply {
+                text = "Swim Log"
+                textSize = 20f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(WHITE)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_header_more)
+                contentDescription = "More options"
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { view ->
+                    android.widget.PopupMenu(this@MainActivity, view).apply {
+                        HeaderMenuItems.entries.forEach { entry ->
+                            menu.add(entry.label).apply {
+                                when (entry.action) {
+                                    HeaderMenuAction.LOGOUT -> {
+                                        isEnabled = secretStore.isAppToken()
+                                        setOnMenuItemClickListener { disconnectAccount(); true }
+                                    }
+                                    HeaderMenuAction.SETTINGS -> setOnMenuItemClickListener { showScreen(Tab.SETTINGS); true }
+                                    HeaderMenuAction.PLACEHOLDER -> {
+                                        isEnabled = false
+                                        contentDescription = "Reserved for future use"
+                                    }
+                                }
+                            }
+                        }
+                        show()
+                    }
+                }
+            }, LinearLayout.LayoutParams(dp(28), dp(32)))
+        })
+        addView(TextView(this@MainActivity).apply {
+            text = title
+            textSize = 24f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(WHITE)
+            setPadding(0, 0, 0, dp(7))
+        })
+        addView(View(this@MainActivity).apply { setBackgroundColor(CYAN) }, LinearLayout.LayoutParams(-1, dp(3)))
     }
 
     private fun card() = LinearLayout(this).apply {
