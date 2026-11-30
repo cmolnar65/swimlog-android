@@ -33,12 +33,20 @@ class SecretStore(context: Context) {
         saveEncrypted("token_iv", "token_ciphertext", token)
     }
 
-    fun saveAuthorizationAttempt(state: String, verifier: String) {
+    fun saveAppToken(token: String, scopes: Set<String>) {
+        require(APP_TOKEN.matches(token)) { "Invalid app API token" }
+        require("read" in scopes && "preferences:write" in scopes) { "Required account permissions are missing" }
+        saveEncrypted("token_iv", "token_ciphertext", token)
+        prefs.edit().putString("app_scopes", scopes.sorted().joinToString(" ")).apply()
+    }
+
+    fun saveAuthorizationAttempt(state: String, verifier: String, incrementalHealthConnect: Boolean = false) {
         require(state.matches(Regex("^[A-Za-z0-9_-]{43}$")) && verifier.matches(Regex("^[A-Za-z0-9._~-]{43,128}$"))) {
             "Invalid sign-in state"
         }
         saveEncrypted("authorization_state_iv", "authorization_state", state)
         saveEncrypted("authorization_verifier_iv", "authorization_verifier", verifier)
+        prefs.edit().putBoolean("authorization_incremental_hc", incrementalHealthConnect).apply()
     }
 
     fun authorizationAttempt(): Pair<String, String>? {
@@ -49,13 +57,26 @@ class SecretStore(context: Context) {
 
     fun clearAuthorizationAttempt() {
         prefs.edit().remove("authorization_state_iv").remove("authorization_state")
-            .remove("authorization_verifier_iv").remove("authorization_verifier").apply()
+            .remove("authorization_verifier_iv").remove("authorization_verifier")
+            .remove("authorization_incremental_hc").apply()
     }
+
+    fun authorizationIsIncrementalHealthConnect(): Boolean = prefs.getBoolean("authorization_incremental_hc", false)
 
     fun endpoint(): String? = prefs.getString("endpoint", null)
 
     fun token(): String? {
         return decrypt("token_iv", "token_ciphertext")
+    }
+
+    fun isAppToken(): Boolean = token()?.let(APP_TOKEN::matches) == true
+
+    fun appScopes(): Set<String> = prefs.getString("app_scopes", "").orEmpty().split(' ').filter(String::isNotBlank).toSet()
+
+    fun hasHealthConnectScope(): Boolean = isAppToken() && "health_connect:write" in appScopes()
+
+    fun clearToken() {
+        prefs.edit().remove("token_iv").remove("token_ciphertext").remove("app_scopes").apply()
     }
 
     fun clear() { prefs.edit().clear().apply() }
@@ -86,5 +107,9 @@ class SecretStore(context: Context) {
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setRandomizedEncryptionRequired(true).build())
         return generator.generateKey()
+    }
+
+    private companion object {
+        val APP_TOKEN = Regex("^slapi_[0-9]{1,20}_[A-Za-z0-9_-]{43}$")
     }
 }

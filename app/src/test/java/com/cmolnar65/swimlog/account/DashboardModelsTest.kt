@@ -1,0 +1,57 @@
+package com.cmolnar65.swimlog.account
+
+import java.time.LocalDate
+import java.time.ZoneId
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class DashboardModelsTest {
+    @Test fun parsesAccountTimezoneAndDisplayUnits() {
+        val (name, zoneAndUnits) = DashboardResponseParser.parseMe(
+            """{"user":{"display_name":"Swimmer"},"timezone":"America/Denver","preferences":{"units":{"swim_course":"yd","running":"km","weight":"kg","show_secondary":true}}}""",
+        )
+        assertEquals("Swimmer", name)
+        assertEquals(ZoneId.of("America/Denver"), zoneAndUnits.first)
+        assertEquals("yd", zoneAndUnits.second.swimCourse)
+        assertEquals("km", zoneAndUnits.second.running)
+        assertEquals("kg", zoneAndUnits.second.weight)
+        assertEquals(true, zoneAndUnits.second.showSecondary)
+    }
+
+    @Test fun weekAndMonthSummariesIncludeSwimDistanceAndCountAllWorkouts() {
+        val zone = ZoneId.of("America/Denver")
+        val workouts = DashboardResponseParser.parseWorkouts(
+            """{"workouts":[
+              {"id":1,"workout_type":"pool","workout_start":"2026-11-30 07:00:00","total_distance_m":1000,"original_distance":1000,"original_distance_unit":"m"},
+              {"id":2,"workout_type":"open_water","workout_start":"2026-11-24 07:00:00","total_distance_m":1500,"original_distance":1500,"original_distance_unit":"m"},
+              {"id":3,"workout_type":"running","workout_start":"2026-11-29 07:00:00","total_distance_m":5000}
+            ],"pages":1}""",
+            zone,
+        )
+        val data = DashboardData("Swimmer", zone, DisplayUnits(), workouts, null)
+        assertEquals(DashboardSummary(1000.0, 2), data.summary(LocalDate.parse("2026-11-29"), LocalDate.parse("2026-12-01")))
+        assertEquals(DashboardSummary(2500.0, 3), data.summary(LocalDate.parse("2026-11-01"), LocalDate.parse("2026-12-01")))
+        val yards = data.copy(units = DisplayUnits(swimCourse = "yd"))
+        assertEquals(DashboardSummary(0.0, 3), yards.summary(LocalDate.parse("2026-11-01"), LocalDate.parse("2026-12-01")))
+    }
+
+    @Test fun plannedCardSelectsNextIncompleteWorkoutAndHandlesEmptyResponse() {
+        val planned = DashboardResponseParser.parsePlanned(
+            """{"planned_workouts":[
+              {"planned_date":"2026-12-03","title":"Later","workout_type":"pool","status":"planned","planned_distance_m":2000},
+              {"planned_date":"2026-12-01","title":"Done","workout_type":"pool","status":"completed","planned_distance_m":1000},
+              {"planned_date":"2026-12-02","title":"Next up","workout_type":"running","status":"planned","planned_distance_m":5000}
+            ]}""",
+        )
+        assertEquals("Next up", planned?.title)
+        assertEquals(LocalDate.parse("2026-12-02"), planned?.date)
+        assertNull(DashboardResponseParser.parsePlanned("""{"planned_workouts":[]}"""))
+    }
+
+    @Test fun distanceFormattingUsesConfiguredUnits() {
+        assertEquals("1093 yds", UnitFormatter.swim(1000.0, "yd"))
+        assertEquals("1000 m", UnitFormatter.swim(1000.0, "m"))
+        assertEquals("1000 m (1093 yds)", UnitFormatter.swim(1000.0, "m", showSecondary = true))
+    }
+}

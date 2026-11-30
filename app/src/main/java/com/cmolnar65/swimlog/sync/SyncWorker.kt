@@ -14,8 +14,16 @@ import com.cmolnar65.swimlog.security.SecretStore
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         return try {
+            val store = SecretStore(applicationContext)
+            val settings = applicationContext.getSharedPreferences("client_settings", Context.MODE_PRIVATE)
+            val enabled = if (settings.contains("health_connect_sync_enabled")) {
+                settings.getBoolean("health_connect_sync_enabled", false)
+            } else {
+                store.hasHealthConnectScope()
+            }
+            if (!enabled || !store.hasHealthConnectScope()) return Result.success()
             val client = HealthConnectClient.getOrCreate(applicationContext)
-            val summary = SyncEngine(SecretStore(applicationContext)).sync(client)
+            val summary = SyncEngine(store).sync(client)
             SyncEngine.persistSummary(applicationContext, "Sync complete: ${summary.added} added, ${summary.duplicates} already present, ${summary.conflicts} conflicts, ${summary.rejected} rejected")
             if (summary.retryable) Result.retry() else Result.success()
         } catch (failure: TransientImportException) {
@@ -33,6 +41,11 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
     companion object {
         const val UNIQUE_NAME = "swimlog-health-connect-sync"
         private const val RETRY_NAME = "swimlog-health-connect-retry"
+
+        fun cancel(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(UNIQUE_NAME)
+            WorkManager.getInstance(context).cancelUniqueWork(RETRY_NAME)
+        }
 
         fun enqueueOneTime(context: Context) {
             val request = OneTimeWorkRequestBuilder<SyncWorker>()

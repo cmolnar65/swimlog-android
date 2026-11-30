@@ -11,6 +11,7 @@ class SyncFailureMessageTest {
         assertTrue(message.contains("HTTP 401"))
         assertTrue(message.contains("Sign in again"))
         assertTrue(!message.contains("slhc_"))
+        assertTrue(!message.contains("slapi_"))
     }
 
     @Test
