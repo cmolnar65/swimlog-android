@@ -14,6 +14,7 @@ import android.widget.EditText
 import android.widget.Button
 import android.widget.CompoundButton
 import android.widget.CheckBox
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -288,6 +289,10 @@ class MainActivity : ComponentActivity() {
             val label = workout.start.format(DateTimeFormatter.ofPattern("EEE, MMM d"))
             val distance = UnitFormatter.workoutDistance(workout, units).orEmpty()
             addView(horizontal {
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(workoutIcon(workout.type))
+                    contentDescription = activityLabel(workout.type)
+                }, LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(12) })
                 val details = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     addView(title(activityLabel(workout.type)))
@@ -315,18 +320,46 @@ class MainActivity : ComponentActivity() {
             elevation = dp(8).toFloat()
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
-        listOf(Tab.HOME to "Home", Tab.SETTINGS to "Settings").forEach { (tab, label) ->
-            val button = TextView(this).apply {
-                text = if (tab == currentTab) "●  $label" else label
+        listOf(Tab.HOME to ("Home" to R.drawable.ic_nav_home), Tab.SETTINGS to ("Settings" to R.drawable.ic_nav_settings)).forEach { (tab, item) ->
+            val (label, icon) = item
+            val active = tab == currentTab
+            val color = if (active) BLUE else MUTED
+            val button = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                textSize = 14f
-                setTextColor(if (tab == currentTab) BLUE else MUTED)
-                setPadding(dp(28), dp(10), dp(28), dp(10))
-                setOnClickListener { if (tab != currentTab) showScreen(tab) }
+                setPadding(0, dp(4), 0, dp(4))
+                isClickable = true
+                isFocusable = true
+                contentDescription = label
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(icon)
+                    imageTintList = android.content.res.ColorStateList.valueOf(color)
+                    contentDescription = null
+                }, LinearLayout.LayoutParams(dp(24), dp(24)))
+                addView(TextView(this@MainActivity).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    textSize = 13f
+                    setTextColor(color)
+                    if (active) setTypeface(null, Typeface.BOLD)
+                    setPadding(0, dp(2), 0, 0)
+                })
+                setOnClickListener { if (!active) showScreen(tab) }
             }
             nav.addView(button, LinearLayout.LayoutParams(0, -2, 1f))
         }
         return nav
+    }
+
+    private fun workoutIcon(type: String): Int = when (type) {
+        "pool" -> R.drawable.ic_workout_pool
+        "open_water" -> R.drawable.ic_workout_open_water
+        "running", "running_treadmill" -> R.drawable.ic_workout_run
+        "walking" -> R.drawable.ic_workout_walk
+        "cycling" -> R.drawable.ic_workout_cycle
+        "hiking" -> R.drawable.ic_workout_hike
+        "indoor_rowing" -> R.drawable.ic_workout_row
+        else -> R.drawable.ic_workout_generic
     }
 
     private fun header(title: String, subtitle: String): View = LinearLayout(this).apply {
