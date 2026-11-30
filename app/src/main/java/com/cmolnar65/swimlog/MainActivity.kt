@@ -13,6 +13,7 @@ import android.text.InputType
 import android.widget.EditText
 import android.widget.Button
 import android.widget.CompoundButton
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -165,7 +166,7 @@ class MainActivity : ComponentActivity() {
             } else {
                 page.addView(summaryCard(info), cardParams())
                 page.addView(plannedCard(info.planned), cardParams())
-                page.addView(recentCard(info.workouts.take(5), info.units), cardParams())
+                page.addView(recentCard(info.recentWorkouts(showSwimOnlyRecentWorkouts()), info.units), cardParams())
             }
             page.addView(healthConnectCard(), cardParams())
         }
@@ -210,6 +211,14 @@ class MainActivity : ComponentActivity() {
             saveUnits(mapOf("show_secondary" to checked))
         })
         page.addView(units, cardParams())
+
+        val dashboardSettings = card()
+        dashboardSettings.addView(sectionLabel("DASHBOARD"))
+        dashboardSettings.addView(body("Choose which workouts appear in the dashboard's recent-workouts list."))
+        dashboardSettings.addView(checkBoxRow("Show Swim Only Recent Workouts", showSwimOnlyRecentWorkouts()) { checked ->
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(SHOW_SWIM_ONLY_RECENT, checked).apply()
+        })
+        page.addView(dashboardSettings, cardParams())
 
         val hc = card()
         hc.addView(sectionLabel("HEALTH CONNECT"))
@@ -360,6 +369,20 @@ class MainActivity : ComponentActivity() {
         addView(Switch(this@MainActivity).apply {
             isChecked = checked; isEnabled = enabled
             setOnCheckedChangeListener { _: CompoundButton, value: Boolean -> if (!updatingSettings) onChange(value) }
+        })
+    }
+
+    private fun checkBoxRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(4), 0, dp(4))
+        addView(CheckBox(this@MainActivity).apply {
+            text = label
+            textSize = 14f
+            setTextColor(TEXT)
+            buttonTintList = android.content.res.ColorStateList.valueOf(BLUE)
+            isChecked = checked
+            setOnCheckedChangeListener { _: CompoundButton, value: Boolean -> onChange(value) }
         })
     }
 
@@ -694,6 +717,9 @@ class MainActivity : ComponentActivity() {
 
     private fun backgroundSyncEnabled(): Boolean = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(HC_BACKGROUND, false)
 
+    private fun showSwimOnlyRecentWorkouts(): Boolean =
+        getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(SHOW_SWIM_ONLY_RECENT, false)
+
     private fun healthConnectEnabled(): Boolean {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         return secretStore.hasHealthConnectScope() &&
@@ -757,6 +783,7 @@ class MainActivity : ComponentActivity() {
         private const val PREFS = "client_settings"
         private const val HC_ENABLED = "health_connect_sync_enabled"
         private const val HC_BACKGROUND = "health_connect_background_enabled"
+        private const val SHOW_SWIM_ONLY_RECENT = "show_swim_only_recent_workouts"
         private const val NAVY = 0xFF06326E.toInt()
         private const val BLUE = 0xFF0072CF.toInt()
         private const val CYAN = 0xFF26D3F0.toInt()

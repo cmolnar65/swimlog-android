@@ -36,6 +36,25 @@ class DashboardModelsTest {
         assertEquals(DashboardSummary(0.0, 3), yards.summary(LocalDate.parse("2026-11-01"), LocalDate.parse("2026-12-01")))
     }
 
+    @Test fun swimOnlyRecentWorkoutsFilterBeforeApplyingFiveWorkoutLimit() {
+        val zone = ZoneId.of("UTC")
+        val workouts = DashboardResponseParser.parseWorkouts(
+            """{"workouts":[
+              {"id":1,"workout_type":"pool","workout_start":"2026-11-30 07:00:00"},
+              {"id":2,"workout_type":"running","workout_start":"2026-11-29 07:00:00"},
+              {"id":3,"workout_type":"open_water","workout_start":"2026-11-28 07:00:00"},
+              {"id":4,"workout_type":"cycling","workout_start":"2026-11-27 07:00:00"},
+              {"id":5,"workout_type":"hiking","workout_start":"2026-11-26 07:00:00"},
+              {"id":6,"workout_type":"pool","workout_start":"2026-11-25 07:00:00"}
+            ],"pages":1}""",
+            zone,
+        )
+        val data = DashboardData("Swimmer", zone, DisplayUnits(), workouts, null)
+
+        assertEquals(listOf(1L, 2L, 3L, 4L, 5L), data.recentWorkouts(swimOnly = false).map { it.id })
+        assertEquals(listOf(1L, 3L, 6L), data.recentWorkouts(swimOnly = true).map { it.id })
+    }
+
     @Test fun plannedCardSelectsNextIncompleteWorkoutAndHandlesEmptyResponse() {
         val planned = DashboardResponseParser.parsePlanned(
             """{"planned_workouts":[

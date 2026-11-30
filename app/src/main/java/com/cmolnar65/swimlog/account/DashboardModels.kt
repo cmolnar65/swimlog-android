@@ -43,6 +43,12 @@ internal data class DashboardData(
     val workouts: List<DashboardWorkout>,
     val planned: PlannedWorkoutSummary?,
 ) {
+    fun recentWorkouts(swimOnly: Boolean): List<DashboardWorkout> = workouts
+        .asSequence()
+        .filter { !swimOnly || it.type == "pool" || it.type == "open_water" }
+        .take(5)
+        .toList()
+
     fun summary(startInclusive: LocalDate, endExclusive: LocalDate): DashboardSummary {
         val selected = workouts.filter { it.start.toLocalDate() >= startInclusive && it.start.toLocalDate() < endExclusive }
         val swim = selected.filter { workout ->
