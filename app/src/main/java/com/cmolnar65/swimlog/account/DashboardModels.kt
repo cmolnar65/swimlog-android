@@ -3,6 +3,7 @@ package com.cmolnar65.swimlog.account
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.time.DayOfWeek
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -36,6 +37,45 @@ internal data class DashboardWorkout(
 
 internal data class PlannedWorkoutSummary(val date: LocalDate, val title: String, val type: String, val distanceMeters: Double?)
 internal data class DashboardSummary(val swimDistanceMeters: Double, val workoutCount: Int)
+internal data class CalendarDateRange(val start: LocalDate, val endInclusive: LocalDate)
+internal data class CalendarPlan(
+    val id: Long,
+    val date: LocalDate,
+    val startTime: String?,
+    val title: String,
+    val type: String,
+    val distanceMeters: Double?,
+    val status: String,
+)
+internal data class CalendarEvent(
+    val id: Long,
+    val date: LocalDate,
+    val startTime: String?,
+    val title: String,
+    val location: String?,
+)
+internal data class CalendarData(
+    val workouts: List<DashboardWorkout>,
+    val plans: List<CalendarPlan>,
+    val events: List<CalendarEvent>,
+)
+
+internal object CalendarDateRanges {
+    fun visible(date: LocalDate, monthMode: Boolean, firstDay: DayOfWeek): CalendarDateRange {
+        if (!monthMode) {
+            val start = startOfWeek(date, firstDay)
+            return CalendarDateRange(start, start.plusDays(6))
+        }
+        val firstOfMonth = date.withDayOfMonth(1)
+        val start = startOfWeek(firstOfMonth, firstDay)
+        return CalendarDateRange(start, start.plusDays(41))
+    }
+
+    fun startOfWeek(date: LocalDate, firstDay: DayOfWeek): LocalDate {
+        val daysSinceStart = (date.dayOfWeek.value - firstDay.value + 7) % 7
+        return date.minusDays(daysSinceStart.toLong())
+    }
+}
 internal data class DashboardData(
     val displayName: String,
     val zone: ZoneId,
@@ -87,7 +127,11 @@ internal object DashboardResponseParser {
 
     fun parseWorkouts(raw: String, zone: ZoneId): List<DashboardWorkout> {
         val root = json.parseToJsonElement(raw).jsonObject
-        val rows = root["workouts"]?.jsonArray ?: JsonArray(emptyList())
+        return parseWorkoutRows(root["workouts"]?.jsonArray, zone)
+    }
+
+    internal fun parseWorkoutRows(rows: JsonArray?, zone: ZoneId): List<DashboardWorkout> {
+        val rows = rows ?: JsonArray(emptyList())
         return rows.mapNotNull { element ->
             val row = element.jsonObject
             val startText = row.string("workout_start") ?: return@mapNotNull null
@@ -124,6 +168,48 @@ internal object DashboardResponseParser {
 
     private fun JsonObject.string(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
     private fun JsonObject.bool(key: String): Boolean? = this[key]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
+    private fun JsonObject.number(key: String): Double? = this[key]?.jsonPrimitive?.doubleOrNull
+}
+
+internal object CalendarResponseParser {
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun parse(raw: String, zone: ZoneId): CalendarData {
+        val root = json.parseToJsonElement(raw).jsonObject
+        val plans = (root["planned_workouts"]?.jsonArray ?: JsonArray(emptyList())).mapNotNull { element ->
+            val row = element.jsonObject
+            val date = runCatching { LocalDate.parse(row.string("planned_date")) }.getOrNull() ?: return@mapNotNull null
+            val status = row.string("status") ?: "planned"
+            if (status == "cancelled" || status == "canceled") return@mapNotNull null
+            CalendarPlan(
+                id = row.number("id")?.toLong() ?: return@mapNotNull null,
+                date = date,
+                startTime = row.string("planned_start_time")?.takeIf(String::isNotBlank),
+                title = row.string("title")?.takeIf(String::isNotBlank) ?: "Planned workout",
+                type = row.string("workout_type") ?: "pool",
+                distanceMeters = row.number("planned_distance_m"),
+                status = status,
+            )
+        }
+        val events = (root["events"]?.jsonArray ?: JsonArray(emptyList())).mapNotNull { element ->
+            val row = element.jsonObject
+            val date = runCatching { LocalDate.parse(row.string("event_date")) }.getOrNull() ?: return@mapNotNull null
+            CalendarEvent(
+                id = row.number("id")?.toLong() ?: return@mapNotNull null,
+                date = date,
+                startTime = row.string("event_time")?.takeIf(String::isNotBlank),
+                title = row.string("event_name")?.takeIf(String::isNotBlank) ?: "Event",
+                location = row.string("location")?.takeIf(String::isNotBlank),
+            )
+        }
+        return CalendarData(
+            workouts = DashboardResponseParser.parseWorkoutRows(root["workouts"]?.jsonArray, zone),
+            plans = plans,
+            events = events,
+        )
+    }
+
+    private fun JsonObject.string(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
     private fun JsonObject.number(key: String): Double? = this[key]?.jsonPrimitive?.doubleOrNull
 }
 

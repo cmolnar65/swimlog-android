@@ -40,6 +40,10 @@ import com.cmolnar65.swimlog.account.AppApiClient
 import com.cmolnar65.swimlog.account.AppApiNetworkException
 import com.cmolnar65.swimlog.account.AppApiRequestException
 import com.cmolnar65.swimlog.account.AppAuthorizationCallback
+import com.cmolnar65.swimlog.account.CalendarData
+import com.cmolnar65.swimlog.account.CalendarDateRange
+import com.cmolnar65.swimlog.account.CalendarDateRanges
+import com.cmolnar65.swimlog.account.CalendarResponseParser
 import com.cmolnar65.swimlog.account.DashboardData
 import com.cmolnar65.swimlog.account.DashboardResponseParser
 import com.cmolnar65.swimlog.account.DashboardWorkout
@@ -56,6 +60,8 @@ import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -69,8 +75,16 @@ class MainActivity : ComponentActivity() {
     private var currentTab = Tab.HOME
     private var dashboard: DashboardData? = null
     private var dashboardLoading = false
+    private var landActivitiesAvailable = false
     private var configuredWeekStart = DayOfWeek.SUNDAY
     private var showingMonth = false
+    private var calendarMonthMode = true
+    private var selectedCalendarDate: LocalDate? = null
+    private var calendarData: CalendarData? = null
+    private var calendarDataRange: CalendarDateRange? = null
+    private var calendarLoadingRange: CalendarDateRange? = null
+    private var calendarError: String? = null
+    private var calendarRequestId = 0
     private var updatingSettings = false
     private var syncAfterPermission = false
     private var routeConsentQueue: List<String> = emptyList()
@@ -144,7 +158,11 @@ class MainActivity : ComponentActivity() {
             insets
         }
         setContentView(root)
-        if (tab == Tab.HOME) renderDashboard() else renderSettings()
+        when (tab) {
+            Tab.HOME -> renderDashboard()
+            Tab.CALENDAR -> renderCalendar()
+            Tab.SETTINGS -> renderSettings()
+        }
     }
 
     private fun renderDashboard() {
@@ -245,6 +263,305 @@ class MainActivity : ComponentActivity() {
         addStatus()
     }
 
+    private fun renderCalendar() {
+        page.removeAllViews()
+        page.addView(header("Calendar", "Your workouts and plans"))
+        if (!secretStore.isAppToken()) {
+            val connect = card()
+            connect.addView(title("Connect your Swim Log account"))
+            connect.addView(body("Connect to see your private workouts, events, and planned sessions."))
+            connect.addView(actionButton("Connect Swim Log") { startAuthorization(incremental = false) })
+            page.addView(connect, cardParams())
+            addStatus()
+            return
+        }
+
+        val info = dashboard
+        if (info == null) {
+            val loading = card()
+            loading.addView(title(if (statusText.isBlank()) "Loading your account…" else "Calendar is waiting for account data"))
+            if (statusText.isNotBlank()) loading.addView(actionButton("Retry loading account") { statusText = ""; loadDashboard() })
+            page.addView(loading, cardParams())
+            if (statusText.isBlank()) loadDashboard()
+            addStatus()
+            return
+        }
+
+        val date = calendarCursor()
+        val range = CalendarDateRanges.visible(date, calendarMonthMode, configuredWeekStart)
+        page.addView(calendarControls(range), cardParams())
+        val visibleData = calendarData?.takeIf { calendarDataRange == range }
+        if (visibleData == null) {
+            val loading = card()
+            when {
+                calendarLoadingRange == range -> loading.addView(title("Loading calendar…"))
+                calendarError != null -> {
+                    loading.addView(title("Could not load calendar"))
+                    loading.addView(body(calendarError.orEmpty()))
+                    loading.addView(actionButton("Retry calendar") { calendarError = null; loadCalendar(range) })
+                }
+                else -> {
+                    loading.addView(title("Loading calendar…"))
+                    loadCalendar(range)
+                }
+            }
+            page.addView(loading, cardParams())
+        } else {
+            page.addView(calendarGrid(visibleData, range, date), cardParams())
+            page.addView(selectedDateDetails(visibleData, date))
+        }
+        addStatus()
+    }
+
+    private fun calendarCursor(): LocalDate = selectedCalendarDate ?: LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+
+    private fun calendarControls(range: CalendarDateRange): View = card().apply {
+        addView(horizontal {
+            addView(calendarArrow("‹", "Previous period") { shiftCalendar(-1) }, LinearLayout.LayoutParams(dp(36), dp(40)))
+            val heading = if (calendarMonthMode) {
+                calendarCursor().format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault()))
+            } else {
+                val start = range.start
+                val end = range.endInclusive
+                val first = start.format(DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()))
+                val last = if (start.year == end.year && start.month == end.month) end.format(DateTimeFormatter.ofPattern("d", Locale.getDefault()))
+                    else end.format(DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()))
+                "$first – $last"
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = heading
+                gravity = Gravity.CENTER
+                textSize = 19f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(NAVY)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(calendarArrow("›", "Next period") { shiftCalendar(1) }, LinearLayout.LayoutParams(dp(36), dp(40)))
+            addView(outlinedButton("Today") {
+                selectedCalendarDate = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+                calendarError = null
+                renderCalendar()
+            }, LinearLayout.LayoutParams(dp(68), dp(36)).apply { leftMargin = dp(6) })
+        })
+        addView(periodSelector(), LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(8) })
+    }
+
+    private fun calendarArrow(label: String, description: String, action: () -> Unit): View = TextView(this).apply {
+        text = label
+        contentDescription = description
+        gravity = Gravity.CENTER
+        textSize = 27f
+        setTextColor(BLUE)
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { action() }
+    }
+
+    private fun outlinedButton(label: String, action: () -> Unit): View = TextView(this).apply {
+        text = label
+        gravity = Gravity.CENTER
+        textSize = 13f
+        setTypeface(null, Typeface.BOLD)
+        setTextColor(BLUE)
+        isClickable = true
+        isFocusable = true
+        background = GradientDrawable().apply { setColor(WHITE); cornerRadius = dp(12).toFloat(); setStroke(dp(1), BLUE) }
+        setOnClickListener { action() }
+    }
+
+    private fun periodSelector(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        background = GradientDrawable().apply { setColor(WHITE); cornerRadius = dp(12).toFloat(); setStroke(dp(1), BLUE) }
+        listOf(true to "Month", false to "Week").forEach { (month, label) ->
+            val selected = calendarMonthMode == month
+            addView(TextView(this@MainActivity).apply {
+                text = label
+                gravity = Gravity.CENTER
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (selected) WHITE else BLUE)
+                background = if (selected) GradientDrawable().apply { setColor(BLUE); cornerRadius = dp(10).toFloat() } else null
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    if (calendarMonthMode != month) {
+                        calendarMonthMode = month
+                        calendarError = null
+                        renderCalendar()
+                    }
+                }
+            }, LinearLayout.LayoutParams(0, -1, 1f).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
+        }
+    }
+
+    private fun shiftCalendar(direction: Int) {
+        val date = calendarCursor()
+        selectedCalendarDate = if (calendarMonthMode) {
+            val target = date.withDayOfMonth(1).plusMonths(direction.toLong())
+            target.withDayOfMonth(minOf(date.dayOfMonth, target.lengthOfMonth()))
+        } else date.plusWeeks(direction.toLong())
+        calendarError = null
+        renderCalendar()
+    }
+
+    private fun calendarGrid(data: CalendarData, range: CalendarDateRange, selectedDate: LocalDate): View = card().apply {
+        val weekdays = (0..6).map { configuredWeekStart.plus(it.toLong()) }
+        val weekdayRow = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            weekdays.forEach { day ->
+                addView(TextView(this@MainActivity).apply {
+                    text = day.getDisplayName(TextStyle.SHORT, Locale.getDefault())
+                    gravity = Gravity.CENTER
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(MUTED)
+                }, LinearLayout.LayoutParams(0, dp(28), 1f))
+            }
+        }
+        addView(weekdayRow)
+        addView(separator())
+        val cellCount = if (calendarMonthMode) 42 else 7
+        val totalRows = cellCount / 7
+        repeat(totalRows) { rowIndex ->
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                for (column in 0..6) {
+                    val date = range.start.plusDays((rowIndex * 7 + column).toLong())
+                    addView(calendarDayCell(date, data, selectedDate, calendarMonthMode && date.month != calendarCursor().month),
+                        LinearLayout.LayoutParams(0, if (calendarMonthMode) dp(54) else dp(68), 1f))
+                }
+            }
+            addView(row)
+            if (rowIndex < totalRows - 1) addView(separator())
+        }
+        addView(separator())
+        addView(calendarLegend())
+    }
+
+    private fun calendarDayCell(date: LocalDate, data: CalendarData, selectedDate: LocalDate, outsideMonth: Boolean): View {
+        val dayWorkouts = data.workouts.filter { it.start.toLocalDate() == date }
+        val dayPlans = data.plans.filter { it.date == date }
+        val dayEvents = data.events.filter { it.date == date }
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(1), 0, dp(1))
+            isClickable = true
+            isFocusable = true
+            contentDescription = buildString {
+                append(date.format(DateTimeFormatter.ofPattern("MMMM d", Locale.getDefault())))
+                if (dayWorkouts.isNotEmpty()) append(", ${dayWorkouts.size} workout${if (dayWorkouts.size == 1) "" else "s"}")
+                if (dayPlans.isNotEmpty()) append(", ${dayPlans.size} planned")
+                if (dayEvents.isNotEmpty()) append(", ${dayEvents.size} event${if (dayEvents.size == 1) "" else "s"}")
+            }
+            setOnClickListener {
+                selectedCalendarDate = date
+                renderCalendar()
+            }
+        }
+        val selected = date == selectedDate
+        cell.addView(TextView(this).apply {
+            text = date.dayOfMonth.toString()
+            gravity = Gravity.CENTER
+            textSize = 14f
+            setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+            setTextColor(if (outsideMonth) MUTED else NAVY)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (selected) 0xFFD8F0FF.toInt() else android.graphics.Color.TRANSPARENT)
+                if (selected) setStroke(dp(1), BLUE)
+            }
+        }, LinearLayout.LayoutParams(dp(30), dp(30)))
+        val markers = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        dayWorkouts.map { workoutIcon(it.type) }.distinct().take(2).forEach { icon ->
+            markers.addView(ImageView(this).apply { setImageResource(icon); contentDescription = null }, LinearLayout.LayoutParams(dp(13), dp(13)))
+        }
+        if (dayWorkouts.map { workoutIcon(it.type) }.distinct().size > 2) {
+            markers.addView(TextView(this).apply { text = "+"; textSize = 9f; setTextColor(BLUE) })
+        }
+        if (dayPlans.isNotEmpty()) markers.addView(calendarDot(0xFF32B85A.toInt()))
+        if (dayEvents.isNotEmpty()) markers.addView(calendarDot(NAVY))
+        cell.addView(markers, LinearLayout.LayoutParams(-1, dp(16)))
+        return cell
+    }
+
+    private fun calendarDot(color: Int): View = View(this).apply {
+        background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
+        layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply { leftMargin = dp(2); rightMargin = dp(2) }
+    }
+
+    private fun calendarLegend(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        addView(calendarLegendItem(R.drawable.ic_workout_pool, null, "Swim"), LinearLayout.LayoutParams(0, dp(28), 1f))
+        addView(calendarLegendItem(R.drawable.ic_workout_run, null, "Workout"), LinearLayout.LayoutParams(0, dp(28), 1f))
+        addView(calendarLegendItem(null, 0xFF32B85A.toInt(), "Planned"), LinearLayout.LayoutParams(0, dp(28), 1f))
+        addView(calendarLegendItem(null, NAVY, "Event"), LinearLayout.LayoutParams(0, dp(28), 1f))
+    }
+
+    private fun calendarLegendItem(icon: Int?, dotColor: Int?, label: String): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        if (icon != null) addView(ImageView(this@MainActivity).apply { setImageResource(icon) }, LinearLayout.LayoutParams(dp(15), dp(15)))
+        else addView(calendarDot(dotColor ?: NAVY))
+        addView(TextView(this@MainActivity).apply { text = label; textSize = 10f; setTextColor(TEXT); setPadding(dp(3), 0, 0, 0) })
+    }
+
+    private fun selectedDateDetails(data: CalendarData, date: LocalDate): View {
+        val section = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        section.addView(TextView(this).apply {
+            val today = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+            text = if (date == today) "Today, ${date.format(DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()))}"
+                else date.format(DateTimeFormatter.ofPattern("EEEE, MMM d", Locale.getDefault()))
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(NAVY)
+            setPadding(dp(18), dp(10), dp(18), dp(2))
+        })
+        val workouts = data.workouts.filter { it.start.toLocalDate() == date }.sortedBy { it.start }
+        val plans = data.plans.filter { it.date == date }
+        val events = data.events.filter { it.date == date }
+        if (workouts.isEmpty() && plans.isEmpty() && events.isEmpty()) {
+            section.addView(card().apply { addView(body("No workouts, plans, or events for this day.")) }, cardParams())
+        }
+        workouts.forEach { workout ->
+            val detail = buildList {
+                UnitFormatter.workoutDistance(workout, dashboard?.units ?: DisplayUnits())?.let(::add)
+                workout.start.format(DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault())).let(::add)
+            }.joinToString(" · ")
+            section.addView(calendarEntry(workoutIcon(workout.type), activityLabel(workout.type), detail), cardParams())
+        }
+        plans.forEach { plan ->
+            val prefix = if (plan.status == "completed") "Completed plan" else "Planned"
+            val details = buildList {
+                plan.distanceMeters?.let { add(UnitFormatter.planned(it, plan.type, dashboard?.units ?: DisplayUnits())) }
+                plan.startTime?.let { formatCalendarTime(it)?.let(::add) }
+            }.joinToString(" · ")
+            section.addView(calendarEntry(R.drawable.ic_calendar_marker, "$prefix: ${plan.title}", details), cardParams())
+        }
+        events.forEach { event ->
+            val details = listOfNotNull(event.startTime?.let(::formatCalendarTime), event.location).joinToString(" · ").ifBlank { "Event" }
+            section.addView(calendarEntry(R.drawable.ic_calendar_marker, event.title, details), cardParams())
+        }
+        return section
+    }
+
+    private fun calendarEntry(icon: Int, heading: String, detail: String): View = card().apply {
+        addView(horizontal {
+            addView(ImageView(this@MainActivity).apply { setImageResource(icon); contentDescription = null },
+                LinearLayout.LayoutParams(dp(38), dp(38)).apply { rightMargin = dp(12) })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(title(heading))
+                if (detail.isNotBlank()) addView(body(detail))
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        })
+    }
+
+    private fun formatCalendarTime(value: String): String? {
+        val normalized = value.trim().take(5)
+        return runCatching { java.time.LocalTime.parse(normalized).format(DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault())) }.getOrNull()
+    }
+
     private fun summaryCard(data: DashboardData): View {
         val start = if (showingMonth) LocalDate.now(data.zone).withDayOfMonth(1) else weekStart(LocalDate.now(data.zone), data.zone)
         val end = LocalDate.now(data.zone).plusDays(1)
@@ -320,7 +637,11 @@ class MainActivity : ComponentActivity() {
             elevation = dp(8).toFloat()
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
-        listOf(Tab.HOME to ("Home" to R.drawable.ic_nav_home), Tab.SETTINGS to ("Settings" to R.drawable.ic_nav_settings)).forEach { (tab, item) ->
+        listOf(
+            Tab.HOME to ("Home" to R.drawable.ic_nav_home),
+            Tab.CALENDAR to ("Calendar" to R.drawable.ic_nav_calendar),
+            Tab.SETTINGS to ("Settings" to R.drawable.ic_nav_settings),
+        ).forEach { (tab, item) ->
             val (label, icon) = item
             val active = tab == currentTab
             val color = if (active) BLUE else MUTED
@@ -448,6 +769,61 @@ class MainActivity : ComponentActivity() {
         if (::page.isInitialized) showScreen(currentTab)
     }
 
+    private fun renderCurrentTab() {
+        when (currentTab) {
+            Tab.HOME -> renderDashboard()
+            Tab.CALENDAR -> renderCalendar()
+            Tab.SETTINGS -> renderSettings()
+        }
+    }
+
+    private fun loadCalendar(range: CalendarDateRange) {
+        if (calendarDataRange == range || calendarLoadingRange == range) return
+        val requestId = ++calendarRequestId
+        calendarLoadingRange = range
+        calendarError = null
+        lifecycleScope.launch {
+            try {
+                val site = secretStore.endpoint() ?: throw AppApiRequestException()
+                val token = secretStore.token() ?: throw AppApiRequestException()
+                val zone = dashboard?.zone ?: ZoneId.systemDefault()
+                val raw = appApi.get(site, token, "calendar?start=${range.start}&end=${range.endInclusive}")
+                var result = CalendarResponseParser.parse(raw, zone)
+                if (landActivitiesAvailable) {
+                    val workouts = mutableListOf<DashboardWorkout>()
+                    var pageNumber = 1
+                    while (pageNumber <= 10) {
+                        val path = "workouts?date_from=${range.start}&date_to=${range.endInclusive}&per_page=100&page=$pageNumber&include_land=1"
+                        val workoutResponse = appApi.get(site, token, path)
+                        val rows = DashboardResponseParser.parseWorkouts(workoutResponse, zone)
+                        workouts += rows
+                        val pages = Json.parseToJsonElement(workoutResponse).jsonObject["pages"]?.toString()?.toIntOrNull() ?: pageNumber
+                        if (pageNumber >= pages || rows.isEmpty()) break
+                        pageNumber++
+                    }
+                    result = result.copy(workouts = workouts.distinctBy { it.id }.sortedByDescending { it.start })
+                }
+                if (requestId != calendarRequestId) return@launch
+                calendarData = result
+                calendarDataRange = range
+                calendarError = null
+            } catch (_: AppApiNetworkException) {
+                if (requestId == calendarRequestId) calendarError = "Check your connection, then retry."
+            } catch (failure: AppApiRequestException) {
+                if (requestId == calendarRequestId) {
+                    calendarError = if (failure.status == 403) "Swim Log denied calendar access. Check the account's REST API Access setting." else "Try again in a moment."
+                }
+            } catch (_: Exception) {
+                if (requestId == calendarRequestId) calendarError = "Try again in a moment."
+            } finally {
+                if (requestId == calendarRequestId) {
+                    calendarLoadingRange = null
+                    if (currentTab == Tab.CALENDAR) renderCalendar()
+                }
+            }
+        }
+    }
+
     private fun loadDashboard() {
         if (dashboardLoading) return
         dashboardLoading = true
@@ -467,6 +843,7 @@ class MainActivity : ComponentActivity() {
                     else -> DayOfWeek.SUNDAY
                 }
                 val land = me["capabilities"]?.jsonObject?.get("land_activities")?.toString() == "true"
+                landActivitiesAvailable = land
                 val workoutRows = mutableListOf<DashboardWorkout>()
                 var pageNumber = 1
                 while (pageNumber <= 10) {
@@ -483,19 +860,19 @@ class MainActivity : ComponentActivity() {
                 val planned = DashboardResponseParser.parsePlanned(upcomingRaw)
                 dashboard = DashboardData(name, zone, units, workoutRows, planned)
                 statusText = ""
-                if (currentTab == Tab.HOME) renderDashboard() else if (currentTab == Tab.SETTINGS) renderSettings()
+                renderCurrentTab()
             } catch (_: AppApiNetworkException) {
                 dashboardLoading = false
                 statusText = "Could not reach Swim Log. Check your connection and try again."
-                if (currentTab == Tab.HOME) renderDashboard() else if (currentTab == Tab.SETTINGS) renderSettings()
+                renderCurrentTab()
             } catch (failure: AppApiRequestException) {
                 dashboardLoading = false
                 statusText = if (failure.status == 403) "Swim Log access is unavailable. Check REST API Access in your Swim Log account settings." else "Could not load your dashboard. Try again later."
-                if (currentTab == Tab.HOME) renderDashboard() else if (currentTab == Tab.SETTINGS) renderSettings()
+                renderCurrentTab()
             } catch (_: Exception) {
                 dashboardLoading = false
                 statusText = "Could not load your dashboard. Try again later."
-                if (currentTab == Tab.HOME) renderDashboard() else if (currentTab == Tab.SETTINGS) renderSettings()
+                renderCurrentTab()
             }
             dashboardLoading = false
         }
@@ -587,7 +964,7 @@ class MainActivity : ComponentActivity() {
                             statusText = "Swim Log account connected. Health Connect sync remains off until you enable it."
                         }
                         refreshCurrentScreen()
-                        if (currentTab == Tab.HOME || currentTab == Tab.SETTINGS) loadDashboard()
+                        if (currentTab == Tab.HOME || currentTab == Tab.CALENDAR || currentTab == Tab.SETTINGS) loadDashboard()
                     } catch (_: AppApiNetworkException) {
                         statusText = "Could not reach Swim Log securely. Your saved connection was kept. Try again."
                         refreshCurrentScreen()
@@ -631,6 +1008,11 @@ class MainActivity : ComponentActivity() {
         secretStore.clearToken()
         secretStore.clearEndpoint()
         dashboard = null
+        landActivitiesAvailable = false
+        calendarRequestId++
+        calendarLoadingRange = null
+        calendarData = null
+        calendarDataRange = null
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(HC_ENABLED, false).putBoolean(HC_BACKGROUND, false).apply()
         SyncWorker.cancel(this)
         statusText = "This device was disconnected. Revoke the app token in Swim Log settings to invalidate server access."
@@ -810,7 +1192,7 @@ class MainActivity : ComponentActivity() {
         else -> value
     }
 
-    private enum class Tab { HOME, SETTINGS }
+    private enum class Tab { HOME, CALENDAR, SETTINGS }
     companion object {
         private const val PROVIDER_PACKAGE = "com.google.android.apps.healthdata"
         private const val PREFS = "client_settings"
