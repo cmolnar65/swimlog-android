@@ -161,6 +161,7 @@ class MainActivity : ComponentActivity() {
         when (tab) {
             Tab.HOME -> renderDashboard()
             Tab.CALENDAR -> renderCalendar()
+            Tab.WORKOUTS -> renderWorkouts()
             Tab.SETTINGS -> renderSettings()
         }
     }
@@ -309,6 +310,34 @@ class MainActivity : ComponentActivity() {
         } else {
             page.addView(calendarGrid(visibleData, range, date), cardParams())
             page.addView(selectedDateDetails(visibleData, date))
+        }
+        addStatus()
+    }
+
+    private fun renderWorkouts() {
+        page.removeAllViews()
+        page.addView(header("Workouts", "Your recorded sessions"))
+        if (!secretStore.isAppToken()) {
+            val connect = card()
+            connect.addView(title("Connect your Swim Log account"))
+            connect.addView(body("Connect to see your private workout history."))
+            connect.addView(actionButton("Connect Swim Log") { startAuthorization(incremental = false) })
+            page.addView(connect, cardParams())
+        } else {
+            val info = dashboard
+            if (info == null) {
+                val loading = card()
+                loading.addView(title(if (statusText.isBlank()) "Loading workouts…" else "Workouts are unavailable"))
+                if (statusText.isNotBlank()) loading.addView(actionButton("Retry loading workouts") { statusText = ""; loadDashboard() })
+                page.addView(loading, cardParams())
+                if (statusText.isBlank()) loadDashboard()
+            } else {
+                val summary = card()
+                summary.addView(sectionLabel("LAST 30 DAYS"))
+                summary.addView(body("Your latest recorded workout summaries."))
+                page.addView(summary, cardParams())
+                page.addView(recentCard(info.workouts, info.units), cardParams())
+            }
         }
         addStatus()
     }
@@ -640,6 +669,7 @@ class MainActivity : ComponentActivity() {
         listOf(
             Tab.HOME to ("Home" to R.drawable.ic_nav_home),
             Tab.CALENDAR to ("Calendar" to R.drawable.ic_nav_calendar),
+            Tab.WORKOUTS to ("Workouts" to R.drawable.ic_nav_workouts),
             Tab.SETTINGS to ("Settings" to R.drawable.ic_nav_settings),
         ).forEach { (tab, item) ->
             val (label, icon) = item
@@ -773,6 +803,7 @@ class MainActivity : ComponentActivity() {
         when (currentTab) {
             Tab.HOME -> renderDashboard()
             Tab.CALENDAR -> renderCalendar()
+            Tab.WORKOUTS -> renderWorkouts()
             Tab.SETTINGS -> renderSettings()
         }
     }
@@ -964,7 +995,7 @@ class MainActivity : ComponentActivity() {
                             statusText = "Swim Log account connected. Health Connect sync remains off until you enable it."
                         }
                         refreshCurrentScreen()
-                        if (currentTab == Tab.HOME || currentTab == Tab.CALENDAR || currentTab == Tab.SETTINGS) loadDashboard()
+                        if (currentTab == Tab.HOME || currentTab == Tab.CALENDAR || currentTab == Tab.WORKOUTS || currentTab == Tab.SETTINGS) loadDashboard()
                     } catch (_: AppApiNetworkException) {
                         statusText = "Could not reach Swim Log securely. Your saved connection was kept. Try again."
                         refreshCurrentScreen()
@@ -1192,7 +1223,7 @@ class MainActivity : ComponentActivity() {
         else -> value
     }
 
-    private enum class Tab { HOME, CALENDAR, SETTINGS }
+    private enum class Tab { HOME, CALENDAR, WORKOUTS, SETTINGS }
     companion object {
         private const val PROVIDER_PACKAGE = "com.google.android.apps.healthdata"
         private const val PREFS = "client_settings"
