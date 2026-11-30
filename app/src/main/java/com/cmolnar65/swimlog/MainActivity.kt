@@ -656,8 +656,8 @@ class MainActivity : ComponentActivity() {
         val payload = Json.encodeToString(kotlinx.serialization.json.buildJsonObject {
             put("units", kotlinx.serialization.json.buildJsonObject {
                 changes.forEach { (key, value) -> when (value) {
-                    is String -> put(key, value)
-                    is Boolean -> put(key, value)
+                    is String -> put(key, kotlinx.serialization.json.JsonPrimitive(value))
+                    is Boolean -> put(key, kotlinx.serialization.json.JsonPrimitive(value))
                 } }
             })
         })
