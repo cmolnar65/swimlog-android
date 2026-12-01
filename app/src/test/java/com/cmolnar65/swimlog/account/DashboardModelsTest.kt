@@ -161,11 +161,12 @@ class DashboardModelsTest {
         val sections = WorkoutDetailParser.parse(
             """{"data":{"workout":{"workout_type":"pool","location":"North Pool","elapsed_time_ms":125000,"average_heart_rate":132,"owner_id":77},"laps":[{"lap_number":1,"distance_m":100,"elapsed_time_ms":61000}],"performances":[{"stroke":"freestyle","distance_m":100,"time_ms":55000}]}}""",
         )
-        assertEquals(listOf("Workout", "Laps", "Performances"), sections.map { it.title })
+        assertEquals(listOf("Workout", "Intervals", "Performances"), sections.map { it.title })
         assertTrue(sections.first().rows.contains("Location: North Pool"))
         assertTrue(sections.first().rows.contains("Duration: 2:05"))
         assertTrue(sections.first().rows.none { "Owner" in it })
-        assertTrue(sections[1].rows.any { "Distance: 100 m" in it })
+        assertEquals("Interval 1", sections[1].tiles.single().title)
+        assertEquals("100 m · 1:01", sections[1].tiles.single().summary)
         assertTrue(sections[2].rows.any { "Stroke: freestyle" in it })
     }
 }
