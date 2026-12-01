@@ -157,20 +157,20 @@ class DashboardModelsTest {
         assertEquals(1000.0, UnitFormatter.distanceFromMeters(914.4, "yd"), 0.001)
     }
 
-    @Test fun detailParserIncludesSummaryAndCombinedPerformanceButOmitsRecordIdentifiers() {
+    @Test fun detailParserSeparatesCompactIntervalsFromVisualPerformances() {
         val sections = WorkoutDetailParser.parse(
             """{"data":{"workout":{"workout_type":"pool","location":"North Pool","elapsed_time_ms":125000,"average_heart_rate":132,"owner_id":77},"laps":[{"sequence_no":1,"start_offset_ms":0,"distance_m":100,"elapsed_time_ms":61000}],"performances":[{"course_unit":"m","stroke":"freestyle","distance_value":100,"duration_ms":55000,"is_personal_best":true}]}}""",
         )
-        assertEquals(listOf("Workout", "Performance"), sections.map { it.title })
-        assertTrue(sections.first().rows.contains("Location: North Pool"))
-        assertTrue(sections.first().rows.contains("Duration: 2:05"))
-        assertTrue(sections.first().rows.none { "Owner" in it })
-        val performance = sections[1]
-        assertEquals("Interval 1", performance.tiles.single().title)
-        assertEquals("100 m · 1:01", performance.tiles.single().summary)
+        assertEquals(listOf("Performance", "Intervals & lengths"), sections.map { it.title })
+        assertTrue(sections.all { it.rows.none { row -> "Owner" in row || "Location" in row || "Duration" in row } })
+        val performance = sections.single { it.title == "Performance" }
+        assertTrue(performance.tiles.isEmpty())
         assertEquals("100 m", performance.performances.single().distanceLabel)
         assertEquals("Freestyle", performance.performances.single().stroke)
         assertEquals("0:55", performance.performances.single().durationLabel)
         assertTrue(performance.performances.single().isPersonalBest)
+        val intervals = sections.single { it.title == "Intervals & lengths" }
+        assertEquals("Interval 1", intervals.tiles.single().title)
+        assertEquals("100 m · 1:01", intervals.tiles.single().summary)
     }
 }

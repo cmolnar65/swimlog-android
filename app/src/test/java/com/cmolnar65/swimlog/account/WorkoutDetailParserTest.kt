@@ -81,7 +81,7 @@ class WorkoutDetailParserTest {
         val extra = sections.single { it.title == "More workout details" }
         assertTrue(extra.collapsedByDefault)
         assertEquals(
-            listOf("Finished: 2026-11-01T09:01:30-06:00", "Pool length: 25 m", "Device model: Watch"),
+            listOf("Finished: 2026-11-01T09:01:30-06:00", "Pool length: 25 m", "Device Model: Watch"),
             extra.rows,
         )
         assertTrue(sections.single { it.title == "Analytics" }.collapsedByDefault)
