@@ -241,8 +241,9 @@ internal object WorkoutDetailParser {
             if (parent == null) ungrouped += length else groupedLengths[parent] += length
         }
         val intervalGroups = laps.mapIndexed { index, lap ->
-            val children = withDistanceBars(groupedLengths[index])
-            val groupedDistance = children.mapNotNull { it.distanceMeters }.sum().takeIf { it > 0 }
+            val childRecords = groupedLengths[index]
+            val children = withDistanceBars(childRecords)
+            val groupedDistance = childRecords.mapNotNull { it.distanceMeters }.sum().takeIf { it > 0 }
             val graphDistance = groupedDistance ?: lap.distanceMeters
             val existingLabels = lap.tile.summary.split(" · ").filterNot { part ->
                 part == "Details available" || lap.distanceMeters?.let {
@@ -252,7 +253,7 @@ internal object WorkoutDetailParser {
             lap.tile.copy(
                 summary = (listOfNotNull(graphDistance?.let { UnitFormatter.swim(it, distanceUnit, showSecondary) }) +
                     existingLabels).distinct().joinToString(" · ").ifBlank { lap.tile.summary },
-                children = children.map { it.tile },
+                children = children,
                 graphProgress = null,
             ) to graphDistance
         }
