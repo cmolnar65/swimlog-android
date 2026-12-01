@@ -36,17 +36,18 @@ class SecretStore(context: Context) {
         require("read" in scopes && "preferences:write" in scopes) { "Required account permissions are missing" }
         saveEncrypted("token_iv", "token_ciphertext", token)
         prefs.edit().putString("app_scopes", scopes.sorted().joinToString(" ")).apply()
-        val ownerId = APP_TOKEN.matchEntire(token)?.groupValues?.get(1)
-            ?: throw IllegalArgumentException("Invalid app API token")
         val site = endpoint() ?: throw IllegalStateException("Swim Log site is not configured")
-        prefs.edit().putString("workout_upload_account_key", uploadAccountKeyFor(site, ownerId)).apply()
+        val accountKey = WorkoutUploadAccountBinding.keyForAppToken(site, token)
+            ?: throw IllegalArgumentException("Invalid app API token")
+        prefs.edit().putString("workout_upload_account_key", accountKey).apply()
     }
 
     /** Stable, non-secret owner/site binding for queued files; never returns or stores the bearer token. */
-    fun workoutUploadAccountKey(): String? = prefs.getString("workout_upload_account_key", null)
-
-    internal fun uploadAccountKeyFor(site: String, ownerId: String): String {
-        return WorkoutUploadAccountBinding.key(site, ownerId)
+    fun workoutUploadAccountKey(): String? {
+        val stored = prefs.getString("workout_upload_account_key", null)
+        val resolved = WorkoutUploadAccountBinding.resolve(stored, endpoint(), token()) ?: return null
+        if (stored.isNullOrBlank()) prefs.edit().putString("workout_upload_account_key", resolved).apply()
+        return resolved
     }
 
     fun saveAuthorizationAttempt(state: String, verifier: String, incrementalHealthConnect: Boolean = false) {
