@@ -23,8 +23,10 @@ import android.widget.Switch
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.HealthConnectFeatures
@@ -139,9 +141,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = NAVY
         window.navigationBarColor = WHITE
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = true
+        }
         showScreen(Tab.HOME)
         primeLocalCache()
         handleAuthorizationRedirect(intent?.dataString)
@@ -164,11 +170,12 @@ class MainActivity : ComponentActivity() {
         currentTab = tab
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(PALE)
+            setBackgroundColor(NAVY)
         }
         page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(this).apply { isFillViewport = true; addView(page) }
         val swipe = SwipeRefreshLayout(this).apply {
+            setBackgroundColor(PALE)
             setColorSchemeColors(BLUE, CYAN)
             setOnRefreshListener { refreshVisibleData() }
             addView(scroll, ViewGroup.LayoutParams(-1, -1))
@@ -179,7 +186,11 @@ class MainActivity : ComponentActivity() {
         root.addView(nav, matchWidth())
         val baseBottomPadding = dp(8)
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val systemTop = insets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout(),
+            ).top
             val systemBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            root.setPadding(0, statusBarTopPadding(systemTop), 0, 0)
             nav.setPadding(dp(8), dp(8), dp(8), bottomBarBottomPadding(baseBottomPadding, systemBottom))
             insets
         }
@@ -777,6 +788,7 @@ class MainActivity : ComponentActivity() {
                 contentDescription = "More options"
                 isClickable = true
                 isFocusable = true
+                setPadding(dp(12), dp(12), dp(12), dp(12))
                 setOnClickListener { view ->
                     android.widget.PopupMenu(this@MainActivity, view).apply {
                         HeaderMenuItems.entries.forEach { entry ->
@@ -797,7 +809,7 @@ class MainActivity : ComponentActivity() {
                         show()
                     }
                 }
-            }, LinearLayout.LayoutParams(dp(28), dp(32)))
+            }, LinearLayout.LayoutParams(dp(48), dp(48)))
         })
         addView(TextView(this@MainActivity).apply {
             text = title
