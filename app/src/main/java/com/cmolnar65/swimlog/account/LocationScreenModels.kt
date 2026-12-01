@@ -11,6 +11,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
+private val LOCATION_JSON = Json { ignoreUnknownKeys = true }
+
 internal data class SwimLocation(
     val id: Long,
     val name: String,
@@ -20,7 +22,7 @@ internal data class SwimLocation(
 
 internal object LocationResponseParser {
     fun parseCreated(raw: String): SwimLocation? {
-        val row = runCatching { Json { ignoreUnknownKeys = true }.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        val row = runCatching { LOCATION_JSON.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
         val id = row["id"]?.jsonPrimitive?.longOrNull ?: return null
         val name = row["name"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank) ?: return null
         return SwimLocation(id, name, row["pool_length"]?.jsonPrimitive?.doubleOrNull, row["pool_unit"]?.jsonPrimitive?.contentOrNull)
@@ -33,7 +35,7 @@ internal object LocationResponseParser {
     }.toString()
 
     fun parse(raw: String): List<SwimLocation> {
-        val root = runCatching { Json { ignoreUnknownKeys = true }.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return emptyList()
+        val root = runCatching { LOCATION_JSON.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return emptyList()
         return (runCatching { root["locations"]?.jsonArray }.getOrNull() ?: JsonArray(emptyList())).mapNotNull { element ->
             val row = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
             val id = row["id"]?.jsonPrimitive?.longOrNull ?: return@mapNotNull null
