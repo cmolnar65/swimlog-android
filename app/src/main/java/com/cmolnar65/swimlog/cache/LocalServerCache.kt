@@ -45,6 +45,9 @@ internal interface ServerCacheDao {
 
     @Query("DELETE FROM server_cache WHERE cacheKey LIKE :keyPrefix AND cacheKey NOT IN (SELECT cacheKey FROM server_cache WHERE cacheKey LIKE :keyPrefix ORDER BY savedAtMillis DESC LIMIT 8)")
     suspend fun trimCalendarEntries(keyPrefix: String)
+
+    @Query("DELETE FROM server_cache WHERE cacheKey LIKE :keyPrefix AND cacheKey NOT IN (SELECT cacheKey FROM server_cache WHERE cacheKey LIKE :keyPrefix ORDER BY savedAtMillis DESC LIMIT 8)")
+    suspend fun trimWorkoutEntries(keyPrefix: String)
 }
 
 @Database(entities = [EncryptedCacheEntry::class], version = 1, exportSchema = false)
@@ -93,6 +96,7 @@ internal class LocalServerCache(context: Context) {
             ),
         )
         if (":calendar:" in key) dao.trimCalendarEntries(key.substringBefore(":calendar:") + ":calendar:%")
+        if (":workouts:" in key) dao.trimWorkoutEntries(key.substringBefore(":workouts:") + ":workouts:%")
     }
 
     suspend fun delete(key: String) = mutex.withLock { dao.delete(key) }

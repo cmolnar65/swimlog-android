@@ -11,6 +11,7 @@ import com.cmolnar65.swimlog.account.PlannedWorkoutSummary
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import kotlinx.serialization.decodeFromString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -22,6 +23,7 @@ class ScreenCacheCodecTest {
         val workout = DashboardWorkout(
             17L, "pool", ZonedDateTime.parse("2026-11-30T07:15:00-07:00[America/Denver]"),
             1828.8, 2000.0, "yd", "yd", 1_800_000L,
+            "North Pool", "garmin", 1_700_000L, "freestyle", 132.0, 154.0, 28.0, 34.0,
         )
         val original = DashboardData(
             "Swimmer",
@@ -62,10 +64,37 @@ class ScreenCacheCodecTest {
             "account-a:calendar:2026-11-01:2026-12-12",
             CachePolicy.calendarKey("account-a", CalendarDateRange(LocalDate.parse("2026-11-01"), LocalDate.parse("2026-12-12"))),
         )
+        assertEquals("account-a:workouts:2026-11-01:2026-11-30:pool", CachePolicy.workoutsKey("account-a", LocalDate.parse("2026-11-01"), LocalDate.parse("2026-11-30"), "pool"))
+        assertEquals("account-a:workouts:2026-11-01:2026-11-30:all", CachePolicy.workoutsKey("account-a", LocalDate.parse("2026-11-01"), LocalDate.parse("2026-11-30"), null))
         assertEquals("account-a:dashboard", CachePolicy.dashboardKey("account-a"))
         assertFalse(
             CachePolicy.calendarKey("account-a", CalendarDateRange(LocalDate.parse("2026-11-01"), LocalDate.parse("2026-12-12"))) ==
                 CachePolicy.calendarKey("account-b", CalendarDateRange(LocalDate.parse("2026-11-01"), LocalDate.parse("2026-12-12"))),
         )
+    }
+
+    @Test fun workoutListSnapshotPreservesPagesAndOptionalScreenFields() {
+        val rows = listOf(
+            DashboardWorkout(
+                17L, "pool", ZonedDateTime.parse("2026-11-30T07:15:00-07:00[America/Denver]"),
+                1828.8, 2000.0, "yd", "yd", 1_800_000L, "North Pool", "garmin", 1_700_000L,
+                "freestyle", 132.0, 154.0, 28.0, 34.0,
+            ),
+        )
+        val snapshot = ScreenCacheCodec.workoutListSnapshot(rows, page = 2, pages = 5, total = 431)
+        val decoded = ScreenCacheCodec.decodeWorkoutList(ScreenCacheCodec.encodeWorkoutList(snapshot))
+
+        assertEquals(2, decoded.page)
+        assertEquals(5, decoded.pages)
+        assertEquals(431, decoded.total)
+        assertEquals(rows, decoded.workouts.map { it.toWorkout() })
+    }
+
+    @Test fun cachedWorkoutDecoderAcceptsSummariesWrittenBeforeWorkoutDetailsFields() {
+        val legacy = """{"id":4,"type":"open_water","start":"2026-11-22T08:10:00-07:00[America/Denver]","distanceMeters":null,"originalDistance":null,"originalUnit":null,"courseUnit":null,"elapsedMs":null}"""
+        val decoded = kotlinx.serialization.json.Json.decodeFromString<CachedWorkout>(legacy).toWorkout()
+        assertEquals(4L, decoded.id)
+        assertEquals(null, decoded.location)
+        assertEquals(null, decoded.averageHeartRate)
     }
 }

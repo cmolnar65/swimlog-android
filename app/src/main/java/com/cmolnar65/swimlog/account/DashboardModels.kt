@@ -33,6 +33,14 @@ internal data class DashboardWorkout(
     val originalUnit: String?,
     val courseUnit: String?,
     val elapsedMs: Long?,
+    val location: String? = null,
+    val sourceType: String? = null,
+    val movingMs: Long? = null,
+    val primaryStroke: String? = null,
+    val averageHeartRate: Double? = null,
+    val maxHeartRate: Double? = null,
+    val averageCadence: Double? = null,
+    val maxCadence: Double? = null,
 )
 
 internal data class PlannedWorkoutSummary(val date: LocalDate, val title: String, val type: String, val distanceMeters: Double?)
@@ -146,6 +154,14 @@ internal object DashboardResponseParser {
                 originalUnit = row.string("original_distance_unit"),
                 courseUnit = row.string("pool_length_unit"),
                 elapsedMs = row.number("elapsed_time_ms")?.toLong(),
+                location = row.string("location")?.takeIf(String::isNotBlank),
+                sourceType = row.string("source_type")?.takeIf(String::isNotBlank),
+                movingMs = row.number("moving_time_ms")?.toLong(),
+                primaryStroke = row.string("primary_stroke")?.takeIf(String::isNotBlank),
+                averageHeartRate = row.number("average_heart_rate"),
+                maxHeartRate = row.number("max_heart_rate"),
+                averageCadence = row.number("average_cadence"),
+                maxCadence = row.number("max_cadence"),
             )
         }.sortedByDescending { it.start }
     }
@@ -242,6 +258,30 @@ internal object UnitFormatter {
             else -> "m"
         }
         return format(meters, displayUnit, units.showSecondary)
+    }
+
+    fun workoutUnit(workoutType: String?, units: DisplayUnits): String = when (workoutType) {
+        "pool", "open_water" -> units.swimCourse
+        "running", "running_treadmill" -> units.running
+        "walking" -> units.walking
+        "cycling" -> units.cycling
+        "hiking" -> units.hiking
+        "indoor_rowing" -> units.indoorRowing
+        else -> "m"
+    }
+
+    fun distanceToMeters(distance: Double, unit: String): Double = when (unit) {
+        "yd" -> distance * 0.9144
+        "mi" -> distance * 1609.344
+        "km" -> distance * 1000.0
+        else -> distance
+    }
+
+    fun distanceFromMeters(meters: Double, unit: String): Double = when (unit) {
+        "yd" -> meters / 0.9144
+        "mi" -> meters / 1609.344
+        "km" -> meters / 1000.0
+        else -> meters
     }
 
     private fun format(meters: Double, unit: String, showSecondary: Boolean): String {

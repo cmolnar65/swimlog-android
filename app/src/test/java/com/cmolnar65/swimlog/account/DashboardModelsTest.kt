@@ -5,6 +5,7 @@ import java.time.ZoneId
 import java.time.DayOfWeek
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DashboardModelsTest {
@@ -110,5 +111,61 @@ class DashboardModelsTest {
         assertEquals("1093 yds", UnitFormatter.swim(1000.0, "yd"))
         assertEquals("1000 m", UnitFormatter.swim(1000.0, "m"))
         assertEquals("1000 m (1093 yds)", UnitFormatter.swim(1000.0, "m", showSecondary = true))
+    }
+
+    @Test fun workoutFiltersCombineTypeInclusiveDatesLocationAndDistance() {
+        val zone = ZoneId.of("UTC")
+        val rows = DashboardResponseParser.parseWorkouts(
+            """{"workouts":[
+              {"id":1,"workout_type":"pool","workout_start":"2026-11-30 07:00:00","total_distance_m":1000,"location":"North Pool"},
+              {"id":2,"workout_type":"pool","workout_start":"2026-11-29 07:00:00","total_distance_m":2000,"location":"South Pool"},
+              {"id":3,"workout_type":"running","workout_start":"2026-11-30 08:00:00","total_distance_m":5000,"location":"Trailhead"},
+              {"id":4,"workout_type":"pool","workout_start":"2026-11-28 07:00:00","total_distance_m":1500,"location":"North Pool"}
+            ]}""",
+            zone,
+        )
+        val filters = WorkoutFilters(
+            workoutType = "pool",
+            startDate = LocalDate.parse("2026-11-29"),
+            endDate = LocalDate.parse("2026-11-30"),
+            locationQuery = "north",
+            minimumDistanceMeters = 900.0,
+            maximumDistanceMeters = 1100.0,
+        )
+
+        assertEquals(listOf(1L), WorkoutScreenLogic.filter(rows, filters).map { it.id })
+    }
+
+    @Test fun workoutPageParserReadsPaginationMetadata() {
+        val page = WorkoutScreenLogic.parsePage(
+            """{"page":2,"pages":4,"total":321,"workouts":[{"id":12,"workout_type":"running","workout_start":"2026-11-30 08:00:00"}]}""",
+            ZoneId.of("UTC"),
+        )
+        assertEquals(2, page.page)
+        assertEquals(4, page.pages)
+        assertEquals(321, page.total)
+        assertEquals(listOf(12L), page.workouts.map { it.id })
+    }
+
+    @Test fun workoutFilterDefaultsAndDistanceBoundsUseInclusiveThirtyDaySpan() {
+        val today = LocalDate.parse("2026-11-30")
+        val filters = WorkoutFilters.default(today)
+        assertEquals(LocalDate.parse("2026-11-01"), filters.startDate)
+        assertEquals(today, filters.endDate)
+        assertEquals(0, filters.activeCount())
+        assertEquals(914.4, UnitFormatter.distanceToMeters(1000.0, "yd"), 0.001)
+        assertEquals(1000.0, UnitFormatter.distanceFromMeters(914.4, "yd"), 0.001)
+    }
+
+    @Test fun detailParserIncludesSummaryAndIntervalRowsButOmitsRecordIdentifiers() {
+        val sections = WorkoutDetailParser.parse(
+            """{"data":{"workout":{"workout_type":"pool","location":"North Pool","elapsed_time_ms":125000,"average_heart_rate":132,"owner_id":77},"laps":[{"lap_number":1,"distance_m":100,"elapsed_time_ms":61000}],"performances":[{"stroke":"freestyle","distance_m":100,"time_ms":55000}]}}""",
+        )
+        assertEquals(listOf("Workout", "Laps", "Performances"), sections.map { it.title })
+        assertTrue(sections.first().rows.contains("Location: North Pool"))
+        assertTrue(sections.first().rows.contains("Duration: 2:05"))
+        assertTrue(sections.first().rows.none { "Owner" in it })
+        assertTrue(sections[1].rows.any { "Distance: 100 m" in it })
+        assertTrue(sections[2].rows.any { "Stroke: freestyle" in it })
     }
 }

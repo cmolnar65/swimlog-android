@@ -58,18 +58,36 @@ internal data class CachedWorkout(
     val originalUnit: String?,
     val courseUnit: String?,
     val elapsedMs: Long?,
+    val location: String? = null,
+    val sourceType: String? = null,
+    val movingMs: Long? = null,
+    val primaryStroke: String? = null,
+    val averageHeartRate: Double? = null,
+    val maxHeartRate: Double? = null,
+    val averageCadence: Double? = null,
+    val maxCadence: Double? = null,
 ) {
     fun toWorkout() = DashboardWorkout(
         id, type, ZonedDateTime.parse(start), distanceMeters, originalDistance, originalUnit, courseUnit, elapsedMs,
+        location, sourceType, movingMs, primaryStroke, averageHeartRate, maxHeartRate, averageCadence, maxCadence,
     )
 
     companion object {
         fun from(value: DashboardWorkout) = CachedWorkout(
             value.id, value.type, value.start.toString(), value.distanceMeters, value.originalDistance,
-            value.originalUnit, value.courseUnit, value.elapsedMs,
+            value.originalUnit, value.courseUnit, value.elapsedMs, value.location, value.sourceType, value.movingMs,
+            value.primaryStroke, value.averageHeartRate, value.maxHeartRate, value.averageCadence, value.maxCadence,
         )
     }
 }
+
+@Serializable
+internal data class WorkoutListSnapshot(
+    val workouts: List<CachedWorkout>,
+    val page: Int,
+    val pages: Int,
+    val total: Int?,
+)
 
 @Serializable
 internal data class CachedPlannedWorkout(
@@ -137,6 +155,8 @@ internal object ScreenCacheCodec {
     fun decodeDashboard(value: String): DashboardSnapshot = json.decodeFromString(value)
     fun encodeCalendar(value: CalendarSnapshot): String = json.encodeToString(value)
     fun decodeCalendar(value: String): CalendarSnapshot = json.decodeFromString(value)
+    fun encodeWorkoutList(value: WorkoutListSnapshot): String = json.encodeToString(value)
+    fun decodeWorkoutList(value: String): WorkoutListSnapshot = json.decodeFromString(value)
 
     fun dashboardData(value: DashboardSnapshot): DashboardData {
         val zone = ZoneId.of(value.zoneId)
@@ -154,6 +174,9 @@ internal object ScreenCacheCodec {
         value.plans.map(CachedCalendarPlan::toPlan),
         value.events.map(CachedCalendarEvent::toEvent),
     )
+
+    fun workoutListSnapshot(value: List<com.cmolnar65.swimlog.account.DashboardWorkout>, page: Int, pages: Int, total: Int?) =
+        WorkoutListSnapshot(value.map(CachedWorkout::from), page, pages, total)
 
     fun dashboardSnapshot(
         value: DashboardData,
@@ -186,4 +209,7 @@ internal object CachePolicy {
 
     fun calendarKey(partition: String, range: CalendarDateRange): String =
         "$partition:calendar:${range.start}:${range.endInclusive}"
+
+    fun workoutsKey(partition: String, start: LocalDate, end: LocalDate, type: String?): String =
+        "$partition:workouts:$start:$end:${type ?: "all"}"
 }
