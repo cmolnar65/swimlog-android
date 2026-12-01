@@ -1395,16 +1395,47 @@ class MainActivity : ComponentActivity() {
                 addView(actionButton("Retry") { loadWorkoutDetails(workout.id) })
             }, cardParams())
             workoutDetailSections != null -> workoutDetailSections.orEmpty().forEach { section ->
-                page.addView(card().apply {
-                    addView(sectionLabel(section.title.uppercase(Locale.getDefault())))
-                    section.rows.forEach { addView(body(it)) }
+                val sectionCard = card()
+                val sectionContent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                section.rows.forEach { sectionContent.addView(body(it)) }
+                if (section.performances.isNotEmpty()) {
+                    sectionContent.addView(body("Pace comparison · longer bars are faster"))
                     section.performances.forEach { tile ->
-                        addView(workoutPerformanceTile(tile), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+                        sectionContent.addView(workoutPerformanceTile(tile), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
                     }
-                    section.tiles.forEach { tile ->
-                        addView(workoutDetailTile(tile), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+                }
+                section.tiles.forEach { tile ->
+                    sectionContent.addView(workoutDetailTile(tile), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+                }
+                if (section.collapsedByDefault) {
+                    val indicator = TextView(this).apply {
+                        text = "⌄"
+                        textSize = 18f
+                        setTextColor(MUTED)
                     }
-                }, cardParams())
+                    val header = horizontal {
+                        addView(sectionLabel(section.title.uppercase(Locale.getDefault())), LinearLayout.LayoutParams(0, -2, 1f))
+                        addView(indicator)
+                    }.apply {
+                        isClickable = true
+                        isFocusable = true
+                        contentDescription = "${section.title}. Expand details."
+                    }
+                    sectionContent.visibility = View.GONE
+                    sectionCard.addView(header)
+                    sectionCard.addView(sectionContent)
+                    header.setOnClickListener {
+                        val expanded = sectionContent.visibility != View.VISIBLE
+                        sectionContent.visibility = if (expanded) View.VISIBLE else View.GONE
+                        indicator.text = if (expanded) "⌃" else "⌄"
+                        header.contentDescription = "${section.title}. ${if (expanded) "Collapse" else "Expand"} details."
+                        header.announceForAccessibility("${section.title} ${if (expanded) "expanded" else "collapsed"}")
+                    }
+                } else {
+                    sectionCard.addView(sectionLabel(section.title.uppercase(Locale.getDefault())))
+                    sectionCard.addView(sectionContent)
+                }
+                page.addView(sectionCard, cardParams())
             }
         }
     }
@@ -1447,30 +1478,20 @@ class MainActivity : ComponentActivity() {
             })
         }
         content.addView(labels)
-        content.addView(TextView(this).apply {
-            text = tile.durationLabel
-            textSize = 23f
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(NAVY)
-            setPadding(0, dp(2), 0, dp(1))
-        })
-        content.addView(TextView(this).apply {
-            text = "Pace ${tile.paceLabel}"
-            textSize = 12f
-            setTextColor(TEXT)
-        })
         content.addView(horizontal {
             addView(TextView(this@MainActivity).apply {
-                text = "RELATIVE PACE"
-                textSize = 9f
+                text = tile.durationLabel
+                textSize = 21f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(MUTED)
+                setTextColor(NAVY)
             }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(TextView(this@MainActivity).apply {
-                text = "FASTER →"
-                textSize = 9f
+                text = tile.paceLabel
+                textSize = 13f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(accent)
+                setTextColor(TEXT)
+                gravity = Gravity.END
+                contentDescription = "Pace ${tile.paceLabel}"
             })
         })
         content.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -1478,8 +1499,8 @@ class MainActivity : ComponentActivity() {
             progress = tile.relativePace
             progressTintList = android.content.res.ColorStateList.valueOf(accent)
             progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0xFFE6EAF0.toInt())
-            contentDescription = "Relative pace; longer bars indicate faster pace among listed performances."
-        }, LinearLayout.LayoutParams(-1, dp(8)).apply { topMargin = dp(5) })
+            contentDescription = "Relative pace for ${tile.distanceLabel}; longer bars indicate faster pace among listed performances."
+        }, LinearLayout.LayoutParams(-1, dp(10)).apply { topMargin = dp(7) })
         card.addView(content, LinearLayout.LayoutParams(0, -2, 1f))
         return card
     }

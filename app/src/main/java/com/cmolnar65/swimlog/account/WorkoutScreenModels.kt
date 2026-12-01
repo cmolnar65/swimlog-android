@@ -62,6 +62,7 @@ internal data class WorkoutDetailSection(
     val rows: List<String>,
     val tiles: List<WorkoutDetailTile> = emptyList(),
     val performances: List<WorkoutPerformanceTile> = emptyList(),
+    val collapsedByDefault: Boolean = false,
 )
 
 internal object WorkoutScreenLogic {
@@ -107,6 +108,11 @@ internal object WorkoutScreenLogic {
 internal object WorkoutDetailParser {
     private val json = Json { ignoreUnknownKeys = true }
     private val hiddenKeys = setOf("id", "owner_id", "swimmer_id", "user_id", "source_id", "health_connect_id")
+    private val workoutCardKeys = setOf(
+        "workout_type", "workout_start", "location", "total_distance_m",
+        "original_distance", "original_distance_unit", "elapsed_time_ms", "primary_stroke",
+        "average_heart_rate", "max_heart_rate", "average_cadence", "max_cadence",
+    )
 
     fun parse(raw: String, distanceUnit: String = "m", showSecondary: Boolean = false): List<WorkoutDetailSection> {
         val root = runCatching { json.parseToJsonElement(raw) }.getOrNull() ?: return emptyList()
@@ -114,20 +120,33 @@ internal object WorkoutDetailParser {
         val sections = mutableListOf<WorkoutDetailSection>()
         val summary = mutableListOf<String>()
         val workout = envelope["workout"]?.objectOrNull()
-        if (workout != null) appendRows(workout, summary)
-        else appendRows(envelope, summary, skipCollections = true)
-        if (summary.isNotEmpty()) sections += WorkoutDetailSection("Workout", summary)
+        if (workout != null) appendRows(JsonObject(workout.filterKeys { it !in workoutCardKeys }), summary)
+        else appendRows(
+            JsonObject(envelope.filter { (key, value) -> key !in workoutCardKeys && value !is JsonArray && value !is JsonObject }),
+            summary,
+        )
+        if (summary.isNotEmpty()) sections += WorkoutDetailSection(
+            title = "More workout details",
+            rows = summary,
+            collapsedByDefault = true,
+        )
 
         val intervalTiles = mergeIntervalTiles(
             envelope["laps"], envelope["lengths"], distanceUnit, showSecondary,
         )
         val performanceTiles = parsePerformanceTiles(envelope["performances"], distanceUnit, showSecondary)
-        if (intervalTiles.isNotEmpty() || performanceTiles.isNotEmpty()) {
+        if (performanceTiles.isNotEmpty()) {
             sections += WorkoutDetailSection(
                 title = "Performance",
                 rows = emptyList(),
-                tiles = intervalTiles,
                 performances = performanceTiles,
+            )
+        }
+        if (intervalTiles.isNotEmpty()) {
+            sections += WorkoutDetailSection(
+                title = "Intervals & lengths",
+                rows = emptyList(),
+                tiles = intervalTiles,
             )
         }
 
@@ -136,13 +155,13 @@ internal object WorkoutDetailParser {
             if (value is JsonArray || key in setOf("analytics", "heart_rate_zones")) {
                 val rows = mutableListOf<String>()
                 appendRows(value, rows)
-                if (rows.isNotEmpty()) sections += WorkoutDetailSection(label(key), rows)
+                if (rows.isNotEmpty()) sections += WorkoutDetailSection(label(key), rows, collapsedByDefault = true)
             }
         }
         if (sections.isEmpty()) {
             val fallback = mutableListOf<String>()
             appendRows(envelope, fallback)
-            if (fallback.isNotEmpty()) sections += WorkoutDetailSection("Workout details", fallback)
+            if (fallback.isNotEmpty()) sections += WorkoutDetailSection("More workout details", fallback, collapsedByDefault = true)
         }
         return sections
     }
@@ -191,17 +210,16 @@ internal object WorkoutDetailParser {
             val elapsed = row.number("elapsed_time_ms")?.toLong() ?: row.number("time_ms")?.toLong()
             val stroke = row.string("stroke")?.takeIf { it.isNotBlank() && !it.equals("UNKNOWN", true) }
             val summary = buildList {
-                if (rest) add("Rest")
                 distance?.let { add(UnitFormatter.swim(it, distanceUnit, showSecondary)) }
                 stroke?.let { add(strokeLabel(it)) }
                 elapsed?.let { add(formatTime(it)) }
-                if (isEmpty()) add("Details available")
+                if (isEmpty() && !rest) add("Details available")
             }.joinToString(" · ")
             val details = buildList {
                 row.number("stroke_count")?.toInt()?.let { add("Stroke count: $it") }
                 row.number("swolf_score")?.toInt()?.let { add("SWOLF: $it") }
-                row.string("length_type")?.takeIf(String::isNotBlank)?.let { add("Type: ${label(it)}") }
-                row.string("start_time")?.takeIf(String::isNotBlank)?.let { add("Start: $it") }
+                row.string("length_type")?.takeIf { it.isNotBlank() && !rest }?.let { add("Type: ${label(it)}") }
+                row.string("start_time")?.takeIf { it.isNotBlank() && !rest }?.let { add("Start: $it") }
                 row.number("moving_time_ms")?.toLong()?.let { add("Moving time: ${formatTime(it)}") }
             }
             ParsedInterval(
