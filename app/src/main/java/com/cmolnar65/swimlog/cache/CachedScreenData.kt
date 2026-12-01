@@ -121,12 +121,22 @@ internal data class CachedCalendarPlan(
     val type: String,
     val distanceMeters: Double?,
     val status: String,
+    val durationMs: Long? = null,
+    val poolLengthMeters: Double? = null,
+    val poolCourse: String? = null,
+    val primaryStroke: String? = null,
+    val instructions: String? = null,
+    val completedWorkoutId: Long? = null,
 ) {
-    fun toPlan() = CalendarPlan(id, LocalDate.parse(date), startTime, title, type, distanceMeters, status)
+    fun toPlan() = CalendarPlan(
+        id, LocalDate.parse(date), startTime, title, type, distanceMeters, status,
+        durationMs, poolLengthMeters, poolCourse, primaryStroke, instructions, completedWorkoutId,
+    )
 
     companion object {
         fun from(value: CalendarPlan) = CachedCalendarPlan(
             value.id, value.date.toString(), value.startTime, value.title, value.type, value.distanceMeters, value.status,
+            value.durationMs, value.poolLengthMeters, value.poolCourse, value.primaryStroke, value.instructions, value.completedWorkoutId,
         )
     }
 }

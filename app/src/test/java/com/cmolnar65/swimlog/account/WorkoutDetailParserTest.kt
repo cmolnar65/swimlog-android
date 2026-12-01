@@ -6,6 +6,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WorkoutDetailParserTest {
+    @Test fun intervalWithOnlyRestLengthsHasRestHeading() {
+        val sections = WorkoutDetailParser.parse(
+            """{"workout_type":"pool","laps":[
+              {"sequence_no":1,"start_offset_ms":0,"elapsed_time_ms":10000},
+              {"sequence_no":2,"start_offset_ms":10000,"elapsed_time_ms":20000,"distance_m":25}
+            ],"lengths":[
+              {"start_offset_ms":0,"elapsed_time_ms":10000,"length_type":"rest"},
+              {"start_offset_ms":10000,"elapsed_time_ms":20000,"length_type":"active","distance_m":25}
+            ]}""",
+        )
+        val intervals = sections.single { it.title == "Intervals & lengths" }.tiles
+        assertEquals(listOf("REST", "Interval 2"), intervals.map { it.title })
+        assertEquals(listOf("Rest"), intervals.first().children.map { it.title })
+        assertTrue(intervals.first().isRest)
+    }
+
     @Test fun lapsAndLengthsAreCombinedWithLengthsExpandedUnderTheirOwningInterval() {
         val sections = WorkoutDetailParser.parse(
             """{"workout_type":"pool","elapsed_time_ms":90000,"laps":[

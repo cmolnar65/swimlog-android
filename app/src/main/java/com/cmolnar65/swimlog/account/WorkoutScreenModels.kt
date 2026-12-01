@@ -283,7 +283,11 @@ internal object WorkoutDetailParser {
                     part == UnitFormatter.swim(it, distanceUnit, showSecondary)
                 } == true
             }
+            val restOnly = if (children.isEmpty()) lap.tile.isRest
+            else children.all { it.isRest }
             lap.tile.copy(
+                title = if (restOnly) "REST" else lap.tile.title,
+                isRest = restOnly,
                 summary = (listOfNotNull(graphDistance?.let { UnitFormatter.swim(it, distanceUnit, showSecondary) }) +
                     existingLabels).distinct().joinToString(" · ").ifBlank { lap.tile.summary },
                 children = children,

@@ -63,6 +63,12 @@ import com.cmolnar65.swimlog.account.DashboardResponseParser
 import com.cmolnar65.swimlog.account.DashboardWorkout
 import com.cmolnar65.swimlog.account.DisplayUnits
 import com.cmolnar65.swimlog.account.PlannedWorkoutSummary
+import com.cmolnar65.swimlog.account.PlanMatchCandidate
+import com.cmolnar65.swimlog.account.StructuredPrescription
+import com.cmolnar65.swimlog.account.StructuredPrescriptions
+import com.cmolnar65.swimlog.account.PlannedWorkoutDraft
+import com.cmolnar65.swimlog.account.PlannedWorkoutRecord
+import com.cmolnar65.swimlog.account.PlannedWorkoutScreenModels
 import com.cmolnar65.swimlog.account.UnitFormatter
 import com.cmolnar65.swimlog.account.WorkoutDetailParser
 import com.cmolnar65.swimlog.account.WorkoutFilters
@@ -1486,6 +1492,14 @@ class MainActivity : ComponentActivity() {
             workout.averageCadence?.let { addView(body("Average cadence: ${it.toInt()}")) }
             workout.maxCadence?.let { addView(body("Maximum cadence: ${it.toInt()}")) }
         }, cardParams())
+        if (workout.type == "pool" || workout.type == "open_water") {
+            page.addView(actionButton("Create planned workout") {
+                showPlannedWorkoutForm(
+                    date = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault()),
+                    recordedSwim = workout,
+                )
+            }, cardParams())
+        }
         when {
             workoutDetailLoading -> page.addView(card().apply { addView(title("Loading workout details…")) }, cardParams())
             workoutDetailError != null -> page.addView(card().apply {
@@ -1936,7 +1950,7 @@ class MainActivity : ComponentActivity() {
             contentDescription = buildString {
                 append(date.format(DateTimeFormatter.ofPattern("MMMM d", Locale.getDefault())))
                 if (dayWorkouts.isNotEmpty()) append(", ${dayWorkouts.size} workout${if (dayWorkouts.size == 1) "" else "s"}")
-                if (dayPlans.isNotEmpty()) append(", ${dayPlans.size} planned")
+                if (dayPlans.isNotEmpty()) append(", ${dayPlans.size} planned workout${if (dayPlans.size == 1) "" else "s"}")
                 if (dayEvents.isNotEmpty()) append(", ${dayEvents.size} event${if (dayEvents.size == 1) "" else "s"}")
             }
             setOnClickListener {
@@ -1964,7 +1978,15 @@ class MainActivity : ComponentActivity() {
         if (dayWorkouts.map { workoutIcon(it.type) }.distinct().size > 2) {
             markers.addView(TextView(this).apply { text = "+"; textSize = 9f; setTextColor(BLUE) })
         }
-        if (dayPlans.isNotEmpty()) markers.addView(calendarDot(0xFF32B85A.toInt()))
+        dayPlans.map { it.status }.distinct().forEach { planStatus ->
+            val color = when (planStatus) {
+                "completed" -> BLUE
+                "skipped" -> 0xFFE09A2D.toInt()
+                "cancelled", "canceled" -> MUTED
+                else -> 0xFF32B85A.toInt()
+            }
+            markers.addView(calendarDot(color))
+        }
         if (dayEvents.isNotEmpty()) markers.addView(calendarDot(NAVY))
         cell.addView(markers, LinearLayout.LayoutParams(-1, dp(16)))
         return cell
@@ -2006,6 +2028,18 @@ class MainActivity : ComponentActivity() {
         val workouts = data.workouts.filter { it.start.toLocalDate() == date }.sortedBy { it.start }
         val plans = data.plans.filter { it.date == date }
         val events = data.events.filter { it.date == date }
+        if ("planning:write" in secretStore.appScopes()) {
+            val addPlan = actionButton("Add planned workout") { showPlannedWorkoutForm(date = date) }
+            val isPastDate = date < LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+            addPlan.isEnabled = !isPastDate
+            section.addView(addPlan, cardParams())
+            if (isPastDate) section.addView(body("New planned workouts can be added for today or a future date."), cardParams())
+        } else {
+            section.addView(card().apply {
+                addView(body("Plan workouts from the calendar. This account connection needs planning write access."))
+                addView(actionButton("Enable planned-workout management") { startAuthorizationForScope("planning:write") })
+            }, cardParams())
+        }
         if (workouts.isEmpty() && plans.isEmpty() && events.isEmpty()) {
             section.addView(card().apply { addView(body("No workouts, plans, or events for this day.")) }, cardParams())
         }
@@ -2017,12 +2051,18 @@ class MainActivity : ComponentActivity() {
             section.addView(calendarEntry(workoutIcon(workout.type), activityLabel(workout.type), detail), cardParams())
         }
         plans.forEach { plan ->
-            val prefix = if (plan.status == "completed") "Completed plan" else "Planned"
+            val prefix = PlannedWorkoutScreenModels.statusLabel(plan.status)
             val details = buildList {
                 plan.distanceMeters?.let { add(UnitFormatter.planned(it, plan.type, dashboard?.units ?: DisplayUnits())) }
+                PlannedWorkoutScreenModels.durationLabel(plan.durationMs)?.let { add(it) }
                 plan.startTime?.let { formatCalendarTime(it)?.let(::add) }
             }.joinToString(" · ")
-            section.addView(calendarEntry(R.drawable.ic_calendar_marker, "$prefix: ${plan.title}", details), cardParams())
+            section.addView(calendarEntry(R.drawable.ic_calendar_marker, "$prefix: ${plan.title}", details).apply {
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { loadPlannedWorkoutDetails(plan.id) }
+                contentDescription = "$prefix: ${plan.title}. Tap to view and manage planned workout."
+            }, cardParams())
         }
         events.forEach { event ->
             val details = listOfNotNull(event.startTime?.let(::formatCalendarTime), event.location).joinToString(" · ").ifBlank { "Event" }
@@ -2030,6 +2070,578 @@ class MainActivity : ComponentActivity() {
         }
         section.addView(manualHealthSection(date), cardParams())
         return section
+    }
+
+    private fun loadPlannedWorkoutDetails(id: Long) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val loading = AlertDialog.Builder(this)
+            .setTitle("Planned workout")
+            .setMessage("Loading details…")
+            .setNegativeButton("Close", null)
+            .create()
+        loading.show()
+        lifecycleScope.launch {
+            try {
+                val raw = appApi.get(site, token, "planned-workouts/$id")
+                val plan = PlannedWorkoutScreenModels.parse(raw)
+                loading.dismiss()
+                if (isCurrentConnection(site, token)) {
+                    showPlannedWorkoutDetails(plan)
+                }
+            } catch (_: Exception) {
+                loading.dismiss()
+                if (isCurrentConnection(site, token)) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Could not load planned workout")
+                        .setMessage("Check your connection and try again.")
+                        .setPositiveButton("Retry") { _, _ -> loadPlannedWorkoutDetails(id) }
+                        .setNegativeButton("Close", null)
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun showPlannedWorkoutDetails(plan: PlannedWorkoutRecord) {
+        val units = dashboard?.units ?: DisplayUnits()
+        var detailDialog: AlertDialog? = null
+        val details = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            addView(body("${PlannedWorkoutScreenModels.statusLabel(plan.status)} · ${plan.date.format(DateTimeFormatter.ofPattern("EEE, MMM d, yyyy", Locale.getDefault()))}"))
+            plan.startTime?.let { addView(body("Start: ${formatCalendarTime(it) ?: it}")) }
+            addView(body(if (plan.type == "open_water") "Open water" else "Pool"))
+            plan.distanceMeters?.let { addView(body("Distance: ${UnitFormatter.planned(it, plan.type, units)}")) }
+            PlannedWorkoutScreenModels.durationLabel(plan.durationMs)?.let { addView(body("Duration: $it")) }
+            if (plan.type == "pool") {
+                plan.poolLengthMeters?.let {
+                    val shown = if (plan.poolCourse == "yd") it / 0.9144 else it
+                    addView(body("Pool length: ${"%.2f".format(Locale.getDefault(), shown)} ${plan.poolCourse ?: units.swimCourse}"))
+                }
+                plan.primaryStroke?.let { addView(body("Stroke: $it")) }
+            }
+            plan.instructions?.let { addView(sectionLabel("WORKOUT INSTRUCTIONS")); addView(body(it)) }
+            plan.notes?.let { addView(sectionLabel("NOTES")); addView(body(it)) }
+            addView(actionButton("Structured prescription") {
+                detailDialog?.dismiss()
+                showPrescription(plan)
+            })
+            plan.completedWorkoutId?.let { workoutId ->
+                addView(body("Matched to recorded workout #$workoutId"))
+                calendarData?.workouts?.firstOrNull { it.id == workoutId }?.let { workout ->
+                    addView(actionButton("View recorded workout") {
+                        detailDialog?.dismiss()
+                        openWorkoutDetails(workout)
+                    })
+                }
+            }
+            if ("planning:write" !in secretStore.appScopes()) {
+                addView(body("Reconnect with planned-workout access to make changes."))
+                addView(actionButton("Enable planned-workout management") { startAuthorizationForScope("planning:write") })
+            } else {
+                addView(actionButton("Edit planned workout") { detailDialog?.dismiss(); showPlannedWorkoutForm(plan = plan) })
+                fun addAction(action: PlanAction) {
+                    addView(actionButton(action.label) {
+                        detailDialog?.dismiss()
+                        showPlanAction(plan, action)
+                    })
+                }
+                if (plan.status == "planned" && plan.completedWorkoutId == null) addAction(PlanAction.MOVE)
+                addAction(PlanAction.DUPLICATE)
+                when (plan.status) {
+                    "planned" -> if (plan.completedWorkoutId == null) {
+                        addAction(PlanAction.SKIP)
+                        addAction(PlanAction.CANCEL)
+                    }
+                    "skipped", "cancelled", "canceled" -> addAction(PlanAction.RESTORE)
+                }
+                if (plan.completedWorkoutId != null) {
+                    addAction(PlanAction.UNMATCH)
+                } else if (plan.status == "planned") {
+                    addView(actionButton("Match recorded workout") {
+                        detailDialog?.dismiss()
+                        showPlanMatchCandidates(plan)
+                    })
+                }
+                addAction(PlanAction.DELETE)
+            }
+        }
+        val scroll = ScrollView(this).apply { isFillViewport = true; addView(details) }
+        detailDialog = AlertDialog.Builder(this)
+            .setTitle(plan.title)
+            .setView(scroll)
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
+    private fun showPlannedWorkoutForm(
+        date: LocalDate = calendarCursor(),
+        plan: PlannedWorkoutRecord? = null,
+        recordedSwim: DashboardWorkout? = null,
+    ) {
+        if ("planning:write" !in secretStore.appScopes()) {
+            startAuthorizationForScope("planning:write")
+            return
+        }
+        val units = dashboard?.units ?: DisplayUnits()
+        var selectedDate = plan?.date ?: date
+        var selectedTime = plan?.startTime?.take(5)
+        val initialDistanceUnit = units.swimCourse
+        val initialPoolCourse = plan?.poolCourse
+            ?: recordedSwim?.courseUnit?.takeIf { it in setOf("m", "yd") }
+            ?: units.swimCourse
+        val initialStroke = plan?.primaryStroke ?: when (recordedSwim?.primaryStroke?.trim()?.uppercase(Locale.ROOT)) {
+            "FR", "FREE", "FREESTYLE" -> "FR"
+            "BR", "BREASTSTROKE" -> "BR"
+            "BK", "BACK", "BACKSTROKE" -> "BACK"
+            "BU", "FL", "FLY", "BUTTERFLY" -> "FLY"
+            "MX", "MIXED" -> "MIXED"
+            "IM", "MEDLEY", "INDIVIDUAL MEDLEY" -> "IM"
+            else -> ""
+        }
+        fun displayDistance(meters: Double?, unit: String): String = meters?.let {
+            "%.1f".format(Locale.ROOT, if (unit == "yd") it / 0.9144 else it).let { value ->
+                if (value.endsWith(".0")) value.dropLast(2) else value
+            }
+        }.orEmpty()
+        val dateButton = Button(this)
+        val timeButton = Button(this)
+        val timeEnabled = CheckBox(this).apply { text = "Set start time"; isChecked = selectedTime != null }
+        fun updateDate() { dateButton.text = selectedDate.format(DateTimeFormatter.ofPattern("EEE, MMM d, yyyy", Locale.getDefault())) }
+        fun updateTime() { timeButton.text = selectedTime?.let { formatCalendarTime(it) ?: it } ?: "Choose time"; timeButton.isEnabled = timeEnabled.isChecked }
+        updateDate(); updateTime()
+        dateButton.setOnClickListener {
+            DatePickerDialog(this, { _, year, month, day -> selectedDate = LocalDate.of(year, month + 1, day); updateDate() }, selectedDate.year, selectedDate.monthValue - 1, selectedDate.dayOfMonth).show()
+        }
+        timeEnabled.setOnCheckedChangeListener { _, enabled -> if (!enabled) selectedTime = null; updateTime() }
+        timeButton.setOnClickListener {
+            val current = selectedTime?.let { runCatching { java.time.LocalTime.parse(it) }.getOrNull() } ?: java.time.LocalTime.of(6, 0)
+            TimePickerDialog(this, { _, hour, minute -> selectedTime = "%02d:%02d".format(hour, minute); timeEnabled.isChecked = true; updateTime() }, current.hour, current.minute, false).show()
+        }
+
+        val titleInput = EditText(this).apply { hint = "Workout title"; setSingleLine(true); setText(plan?.title ?: recordedSwim?.let { activityLabel(it.type) }.orEmpty()) }
+        val typeSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Pool", "Open water"))
+            setSelection(if ((plan?.type ?: recordedSwim?.type) == "open_water") 1 else 0)
+        }
+        val distanceInput = EditText(this).apply {
+            hint = "Optional planned distance (${initialDistanceUnit})"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText(displayDistance(plan?.distanceMeters ?: recordedSwim?.distanceMeters?.takeIf { it > 0 && it.isFinite() }, initialDistanceUnit))
+            setSingleLine(true)
+        }
+        val durationInput = EditText(this).apply {
+            hint = "Optional duration (M:SS or H:MM:SS)"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setText(PlannedWorkoutScreenModels.durationLabel(plan?.durationMs ?: recordedSwim?.movingMs?.takeIf { it >= 1000 } ?: recordedSwim?.elapsedMs?.takeIf { it >= 1000 }).orEmpty())
+            setSingleLine(true)
+        }
+        val courseSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Meters", "Yards"))
+            setSelection(if (initialPoolCourse == "yd") 1 else 0)
+        }
+        val poolLengthInput = EditText(this).apply {
+            hint = "Optional pool length (${initialPoolCourse})"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            val length = plan?.poolLengthMeters?.let { if (initialPoolCourse == "yd") it / 0.9144 else it }
+            setText(length?.let { "%.2f".format(Locale.getDefault(), it).trimEnd('0').trimEnd('.') }.orEmpty())
+            setSingleLine(true)
+        }
+        val strokeValues = listOf("Not specified", "Freestyle (FR)", "Breaststroke (BR)", "Backstroke (BACK)", "Butterfly (FLY)", "Mixed (MIXED)", "Individual medley (IM)")
+        val strokeCodes = listOf("", "FR", "BR", "BACK", "FLY", "MIXED", "IM")
+        val strokeSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, strokeValues)
+            setSelection((strokeCodes.indexOf(initialStroke).takeIf { it >= 0 } ?: 0))
+        }
+        val instructionsInput = EditText(this).apply { hint = "Workout instructions"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE; minLines = 3; setText(plan?.instructions.orEmpty()) }
+        val notesInput = EditText(this).apply { hint = "Private notes"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE; minLines = 2; setText(plan?.notes.orEmpty()) }
+        val poolFields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(body("Pool course")); addView(courseSpinner)
+            addView(poolLengthInput)
+            addView(body("Primary stroke")); addView(strokeSpinner)
+        }
+        fun updatePoolFields() { poolFields.visibility = if (typeSpinner.selectedItemPosition == 0) View.VISIBLE else View.GONE }
+        typeSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) = updatePoolFields()
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+        }
+        val saveError = body("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+            addView(body("Date")); addView(dateButton)
+            addView(timeEnabled); addView(timeButton)
+            addView(body("Title")); addView(titleInput)
+            addView(body("Workout type")); addView(typeSpinner)
+            addView(distanceInput); addView(durationInput)
+            addView(poolFields)
+            addView(body("Workout instructions")); addView(instructionsInput)
+            addView(body("Private notes")); addView(notesInput)
+            addView(saveError)
+        }
+        updatePoolFields()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (plan == null) "Add planned workout" else "Edit planned workout")
+            .setView(ScrollView(this).apply { isFillViewport = true; addView(form) })
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton(if (plan == null) "Add" else "Save", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                try {
+                    val today = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+                    if (selectedDate < today && (plan == null || selectedDate != plan.date)) {
+                        throw IllegalArgumentException("New dates must be today or a future day.")
+                    }
+                    val selectedType = if (typeSpinner.selectedItemPosition == 1) "open_water" else "pool"
+                    val selectedCourse = if (courseSpinner.selectedItemPosition == 1) "yd" else "m"
+                    val draft = PlannedWorkoutDraft(
+                        date = selectedDate,
+                        startTime = if (timeEnabled.isChecked) selectedTime else null,
+                        title = titleInput.text.toString(),
+                        type = selectedType,
+                        distance = distanceInput.text.toString(),
+                        distanceUnit = units.swimCourse,
+                        duration = durationInput.text.toString(),
+                        poolLength = poolLengthInput.text.toString(),
+                        poolCourse = selectedCourse,
+                        primaryStroke = strokeCodes.getOrElse(strokeSpinner.selectedItemPosition) { "" },
+                        instructions = instructionsInput.text.toString(),
+                        notes = notesInput.text.toString(),
+                    )
+                    val payload = PlannedWorkoutScreenModels.payload(draft)
+                    savePlannedWorkout(plan?.id, selectedDate, payload, dialog, saveError, openCalendar = recordedSwim != null)
+                } catch (failure: IllegalArgumentException) {
+                    val message = failure.message ?: "Check the planned workout details."
+                    when {
+                        message.contains("date", ignoreCase = true) -> dateButton.error = message
+                        message.contains("time", ignoreCase = true) -> timeButton.error = message
+                        message.contains("distance", ignoreCase = true) -> distanceInput.error = message
+                        message.contains("duration", ignoreCase = true) -> durationInput.error = message
+                        message.contains("pool length", ignoreCase = true) -> poolLengthInput.error = message
+                        else -> titleInput.error = message
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun savePlannedWorkout(id: Long?, date: LocalDate, payload: String, dialog: AlertDialog, error: TextView, openCalendar: Boolean) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        val cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+        save.isEnabled = false
+        cancel.isEnabled = false
+        dialog.setCancelable(false)
+        dialog.setCanceledOnTouchOutside(false)
+        error.text = "Saving planned workout…"
+        lifecycleScope.launch {
+            try {
+                if (id == null) appApi.postJson(site, token, "planned-workouts", payload)
+                else appApi.patchJson(site, token, "planned-workouts/$id", payload)
+                dialog.dismiss()
+                if (!isCurrentConnection(site, token)) return@launch
+                selectedCalendarDate = date
+                finishPlannedWorkoutChange(if (id == null) "Planned workout added." else "Planned workout saved.")
+                if (openCalendar) {
+                    closeWorkoutDetails()
+                    showScreen(Tab.CALENDAR)
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error.text = when (failure) {
+                    is AppApiNetworkException -> "Could not confirm the save. Check your connection and calendar before retrying."
+                    is AppApiRequestException -> when (failure.status) {
+                        403 -> "Swim Log denied planning write access."
+                        404 -> if (id == null) "The server does not support adding plans." else "This plan is no longer available."
+                        else -> "Swim Log could not save this plan. Check the details and try again."
+                    }
+                    else -> "Could not save the planned workout. Try again."
+                }
+            } finally {
+                if (dialog.isShowing) {
+                    save.isEnabled = true
+                    cancel.isEnabled = true
+                    dialog.setCancelable(true)
+                }
+            }
+        }
+    }
+
+    private fun showPrescription(plan: PlannedWorkoutRecord, choose: Boolean = false) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val route = "planned-workouts/${plan.id}/structure"
+        val canWrite = "planning:write" in secretStore.appScopes()
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (choose) "Choose a prescription" else "Structured prescription")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setNegativeButton("Back") { _, _ ->
+                if (choose) showPrescription(plan) else loadPlannedWorkoutDetails(plan.id)
+            }
+            .show()
+        val feedback = body("Loading…").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        content.addView(feedback)
+
+        fun confirmChange(item: StructuredPrescription?) {
+            val confirmation = AlertDialog.Builder(this)
+                .setTitle(if (item == null) "Remove prescription link?" else "Link ${item.title}?")
+                .setMessage(item?.lines?.joinToString("
+") ?: "The prescription stays in your library.")
+                .setNegativeButton("Back", null)
+                .setPositiveButton(if (item == null) "Remove link" else "Link", null)
+                .show()
+            val save = confirmation.getButton(AlertDialog.BUTTON_POSITIVE)
+            val back = confirmation.getButton(AlertDialog.BUTTON_NEGATIVE)
+            save.setOnClickListener {
+                if (!isCurrentConnection(site, token)) {
+                    confirmation.setMessage("The Swim Log connection changed. Reopen the plan and try again.")
+                    return@setOnClickListener
+                }
+                save.isEnabled = false
+                back.isEnabled = false
+                confirmation.setCancelable(false)
+                confirmation.setMessage("Saving…")
+                lifecycleScope.launch {
+                    try {
+                        appApi.patchJson(site, token, route, """{"structure_id":${item?.id ?: "null"}}""")
+                        confirmation.dismiss()
+                        dialog.dismiss()
+                        if (isCurrentConnection(site, token)) {
+                            finishPlannedWorkoutChange("Prescription updated.")
+                            showPrescription(plan)
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        confirmation.setMessage(when {
+                            failure is AppApiRequestException && failure.status == 403 -> "Swim Log denied planning write access."
+                            failure is AppApiNetworkException -> "Could not confirm the change. Reopen the plan to check the current link."
+                            else -> "Swim Log could not change this link. Prescriptions with recorded history may be protected."
+                        })
+                    } finally {
+                        if (confirmation.isShowing) {
+                            save.isEnabled = true
+                            back.isEnabled = true
+                            confirmation.setCancelable(true)
+                        }
+                    }
+                }
+            }
+        }
+
+        lifecycleScope.launch {
+            try {
+                if (choose) {
+                    val items = StructuredPrescriptions.library(appApi.get(site, token, "structured-workouts?filter=active"))
+                    if (!dialog.isShowing || !isCurrentConnection(site, token)) return@launch
+                    feedback.text = if (items.isEmpty()) "There are no active prescriptions in your Swim Log library." else ""
+                    if (canWrite) items.forEach { item ->
+                        content.addView(actionButton(item.title) { confirmChange(item) })
+                    }
+                } else {
+                    val linked = StructuredPrescriptions.linked(appApi.get(site, token, route))
+                    if (!dialog.isShowing || !isCurrentConnection(site, token)) return@launch
+                    feedback.text = if (linked == null) "No prescription linked." else ""
+                    linked?.let { item ->
+                        content.addView(title(item.title))
+                        item.lines.forEach { content.addView(body(it)) }
+                    }
+                    if (canWrite) {
+                        content.addView(actionButton(if (linked == null) "Link a prescription" else "Replace prescription") {
+                            dialog.dismiss()
+                            showPrescription(plan, choose = true)
+                        })
+                        if (linked != null) content.addView(actionButton("Remove link") { confirmChange(null) })
+                    }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (!dialog.isShowing || !isCurrentConnection(site, token)) return@launch
+                feedback.text = "Could not load prescriptions from Swim Log."
+                content.addView(actionButton("Retry") {
+                    dialog.dismiss()
+                    showPrescription(plan, choose)
+                })
+            }
+        }
+    }
+
+    private fun matchCandidateLabel(candidate: PlanMatchCandidate): String = buildList {
+        val time = candidate.start.substringAfter(' ', "").ifBlank { candidate.start.substringAfter('T', "") }
+        add(formatCalendarTime(time) ?: candidate.start)
+        candidate.distanceMeters?.let { add(UnitFormatter.planned(it, candidate.type, dashboard?.units ?: DisplayUnits())) }
+        PlannedWorkoutScreenModels.durationLabel(candidate.activeTimeMs)?.let { add("Active $it") }
+        add("Workout #${candidate.id}")
+    }.joinToString(" · ")
+
+    private fun showPlanMatchCandidates(plan: PlannedWorkoutRecord) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val loading = AlertDialog.Builder(this)
+            .setTitle("Find recorded workouts")
+            .setMessage("Loading swims for ${plan.date}…")
+            .setNegativeButton("Close", null)
+            .show()
+        lifecycleScope.launch {
+            try {
+                val raw = appApi.get(site, token, "planned-workouts/${plan.id}/completion-candidates")
+                val candidates = PlannedWorkoutScreenModels.parseMatchCandidates(raw)
+                if (!loading.isShowing || !isCurrentConnection(site, token)) return@launch
+                loading.dismiss()
+                val picker = AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Match recorded workout")
+                    .setNegativeButton("Back") { _, _ -> loadPlannedWorkoutDetails(plan.id) }
+                if (candidates.isEmpty()) {
+                    picker.setMessage("No recorded swims of the same type were found for ${plan.date}.")
+                } else {
+                    picker.setItems(candidates.map(::matchCandidateLabel).toTypedArray()) { _, index ->
+                        showPlanAction(plan, PlanAction.MATCH, candidates[index])
+                    }
+                }
+                picker.show()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (!loading.isShowing || !isCurrentConnection(site, token)) return@launch
+                loading.dismiss()
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Could not load recorded workouts")
+                    .setMessage(if (failure is AppApiRequestException && failure.status == 404)
+                        "This plan is no longer available." else "Check your connection or Swim Log access and try again.")
+                    .setPositiveButton("Retry") { _, _ -> showPlanMatchCandidates(plan) }
+                    .setNegativeButton("Close", null)
+                    .show()
+            } finally {
+                loading.dismiss()
+            }
+        }
+    }
+
+    private enum class PlanAction(val label: String, val success: String) {
+        MOVE("Move", "Planned workout moved."),
+        DUPLICATE("Duplicate", "Planned workout duplicated."),
+        SKIP("Mark skipped", "Planned workout skipped."),
+        CANCEL("Cancel plan", "Planned workout cancelled."),
+        RESTORE("Restore as planned", "Planned workout restored."),
+        MATCH("Confirm match", "Workout matched and plan marked completed."),
+        UNMATCH("Remove workout match", "Match removed and plan restored."),
+        DELETE("Delete planned workout", "Planned workout deleted."),
+    }
+
+    private fun showPlanAction(plan: PlannedWorkoutRecord, action: PlanAction, candidate: PlanMatchCandidate? = null) {
+        if ("planning:write" !in secretStore.appScopes()) return
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val today = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+        val needsDate = action == PlanAction.MOVE || action == PlanAction.DUPLICATE
+        var date = maxOf(today, plan.date)
+        val dateFormat = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy", Locale.getDefault())
+        val dateButton = Button(this).apply {
+            text = date.format(dateFormat)
+            setOnClickListener {
+                DatePickerDialog(this@MainActivity, { _, year, month, day ->
+                    date = LocalDate.of(year, month + 1, day)
+                    text = date.format(dateFormat)
+                }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+            }
+        }
+        val feedback = body("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            addView(body(plan.title))
+            when {
+                needsDate -> {
+                    addView(body("Choose a date today or later."))
+                    addView(dateButton)
+                }
+                action == PlanAction.MATCH -> candidate?.let { addView(body(matchCandidateLabel(it))) }
+                action == PlanAction.UNMATCH -> addView(body("The recorded workout is kept and the plan returns to Planned."))
+                action == PlanAction.DELETE -> addView(body("This permanently deletes the plan. Any recorded workout is kept."))
+            }
+            addView(feedback)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(action.label)
+            .setView(form)
+            .setNegativeButton("Back") { _, _ ->
+                if (action == PlanAction.MATCH) showPlanMatchCandidates(plan) else loadPlannedWorkoutDetails(plan.id)
+            }
+            .setPositiveButton(action.label, null)
+            .create()
+        dialog.setOnShowListener {
+            val submit = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val back = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+            submit.setOnClickListener {
+                if (needsDate && (date < today || (action == PlanAction.MOVE && date == plan.date))) {
+                    feedback.text = if (date < today) "Choose today or a future date." else "Choose a different date."
+                    return@setOnClickListener
+                }
+                submit.isEnabled = false
+                back.isEnabled = false
+                dateButton.isEnabled = false
+                dialog.setCancelable(false)
+                feedback.text = "Saving…"
+                lifecycleScope.launch {
+                    val route = "planned-workouts/${plan.id}"
+                    try {
+                        when (action) {
+                            PlanAction.MOVE -> appApi.postJson(site, token, "$route/move", """{"date":"$date"}""")
+                            PlanAction.DUPLICATE -> appApi.postJson(site, token, "$route/duplicate", """{"planned_date":"$date"}""")
+                            PlanAction.MATCH -> appApi.patchJson(site, token, "$route/completed-workout", """{"workout_id":${requireNotNull(candidate).id}}""")
+                            PlanAction.UNMATCH -> appApi.patchJson(site, token, "$route/completed-workout", """{"workout_id":null}""")
+                            PlanAction.DELETE -> appApi.delete(site, token, route)
+                            PlanAction.SKIP -> appApi.patchJson(site, token, "$route/status", """{"status":"skipped"}""")
+                            PlanAction.CANCEL -> appApi.patchJson(site, token, "$route/status", """{"status":"cancelled"}""")
+                            PlanAction.RESTORE -> appApi.patchJson(site, token, "$route/status", """{"status":"planned"}""")
+                        }
+                        dialog.dismiss()
+                        if (!isCurrentConnection(site, token)) return@launch
+                        if (needsDate) selectedCalendarDate = date
+                        finishPlannedWorkoutChange(action.success)
+                        android.widget.Toast.makeText(this@MainActivity, action.success, android.widget.Toast.LENGTH_SHORT).show()
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: AppApiNetworkException) {
+                        feedback.text = "Could not confirm the change. Check the calendar before trying again."
+                    } catch (failure: AppApiRequestException) {
+                        feedback.text = when (failure.status) {
+                            403 -> "Swim Log denied planning write access."
+                            404 -> "Swim Log could not find or change this plan. Refresh the calendar."
+                            409 -> "This workout may already be matched. Refresh the calendar and choose again."
+                            else -> "Swim Log could not apply this change. Refresh the calendar and try again."
+                        }
+                    } finally {
+                        if (dialog.isShowing) {
+                            submit.isEnabled = true
+                            back.isEnabled = true
+                            dateButton.isEnabled = true
+                            dialog.setCancelable(true)
+                        }
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun finishPlannedWorkoutChange(message: String) {
+        statusText = message
+        val range = CalendarDateRanges.visible(calendarCursor(), calendarMonthMode, configuredWeekStart)
+        loadCalendar(range, force = true)
+        loadDashboard(force = true)
+        if (currentTab == Tab.CALENDAR) renderCalendar()
     }
 
     private fun manualHealthSection(date: LocalDate): View = card().apply {
@@ -2658,7 +3270,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadCalendar(range: CalendarDateRange, force: Boolean = false) {
-        if (!cachePrimed || calendarLoadingRange == range) return
+        if (!cachePrimed || (!force && calendarLoadingRange == range)) return
         if (!force && calendarDataRange == range && CachePolicy.isFresh(calendarFetchedAt, System.currentTimeMillis())) return
         val site = secretStore.endpoint() ?: return
         val token = secretStore.token() ?: return
@@ -2742,7 +3354,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadDashboard(force: Boolean = false) {
-        if (!cachePrimed || dashboardLoading) return
+        if (!cachePrimed || (dashboardLoading && !force)) return
         if (!force && dashboard != null && CachePolicy.isFresh(dashboardFetchedAt, System.currentTimeMillis())) return
         val site = secretStore.endpoint() ?: return
         val token = secretStore.token() ?: return

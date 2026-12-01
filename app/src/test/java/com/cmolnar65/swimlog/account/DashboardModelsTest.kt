@@ -32,16 +32,22 @@ class DashboardModelsTest {
             """{"range":{"start":"2026-11-01","end":"2026-12-12","first_day":"sunday"},
               "workouts":[{"id":7,"workout_type":"pool","workout_start":"2026-11-22 08:10:00","total_distance_m":2194}],
               "planned_workouts":[
-                {"id":10,"planned_date":"2026-11-22","planned_start_time":"06:00","title":"Technique + aerobic","workout_type":"pool","planned_distance_m":2000,"status":"planned"},
+                {"id":10,"planned_date":"2026-11-22","planned_start_time":"06:00","title":"Technique + aerobic","workout_type":"pool","planned_distance_m":2000,"planned_duration_ms":3600000,"pool_length_m":22.86,"pool_course":"yd","primary_stroke":"BR","workout_instructions":"Warm up, then swim.","status":"planned"},
                 {"id":11,"planned_date":"2026-11-22","title":"Cancelled","workout_type":"pool","status":"cancelled"}],
               "events":[{"id":13,"event_date":"2026-11-22","event_time":"09:00:00","event_name":"Masters meet","location":"Aquatic center"}]}""",
             ZoneId.of("America/Denver"),
         )
 
         assertEquals(listOf(7L), data.workouts.map { it.id })
-        assertEquals(1, data.plans.size)
-        assertEquals("Technique + aerobic", data.plans.single().title)
-        assertEquals("06:00", data.plans.single().startTime)
+        assertEquals(2, data.plans.size)
+        val plan = data.plans.first()
+        assertEquals("Technique + aerobic", plan.title)
+        assertEquals("06:00", plan.startTime)
+        assertEquals(3_600_000L, plan.durationMs)
+        assertEquals(22.86, plan.poolLengthMeters!!, 0.0)
+        assertEquals("yd", plan.poolCourse)
+        assertEquals("Warm up, then swim.", plan.instructions)
+        assertEquals("cancelled", data.plans.last().status)
         assertEquals("Masters meet", data.events.single().title)
         assertEquals("Aquatic center", data.events.single().location)
     }
@@ -99,6 +105,7 @@ class DashboardModelsTest {
             """{"planned_workouts":[
               {"planned_date":"2026-12-03","title":"Later","workout_type":"pool","status":"planned","planned_distance_m":2000},
               {"planned_date":"2026-12-01","title":"Done","workout_type":"pool","status":"completed","planned_distance_m":1000},
+              {"planned_date":"2026-12-01","title":"Skipped","workout_type":"pool","status":"skipped","planned_distance_m":1500},
               {"planned_date":"2026-12-02","title":"Next up","workout_type":"running","status":"planned","planned_distance_m":5000}
             ]}""",
         )

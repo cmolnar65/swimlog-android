@@ -54,6 +54,12 @@ internal data class CalendarPlan(
     val type: String,
     val distanceMeters: Double?,
     val status: String,
+    val durationMs: Long? = null,
+    val poolLengthMeters: Double? = null,
+    val poolCourse: String? = null,
+    val primaryStroke: String? = null,
+    val instructions: String? = null,
+    val completedWorkoutId: Long? = null,
 )
 internal data class CalendarEvent(
     val id: Long,
@@ -172,7 +178,7 @@ internal object DashboardResponseParser {
             val row = item.jsonObject
             val date = runCatching { LocalDate.parse(row.string("planned_date")) }.getOrNull() ?: return@mapNotNull null
             val state = row.string("status") ?: ""
-            if (state in setOf("completed", "cancelled", "canceled")) return@mapNotNull null
+            if (state in setOf("completed", "skipped", "cancelled", "canceled")) return@mapNotNull null
             PlannedWorkoutSummary(
                 date = date,
                 title = row.string("title")?.takeIf(String::isNotBlank) ?: "Planned workout",
@@ -196,7 +202,6 @@ internal object CalendarResponseParser {
             val row = element.jsonObject
             val date = runCatching { LocalDate.parse(row.string("planned_date")) }.getOrNull() ?: return@mapNotNull null
             val status = row.string("status") ?: "planned"
-            if (status == "cancelled" || status == "canceled") return@mapNotNull null
             CalendarPlan(
                 id = row.number("id")?.toLong() ?: return@mapNotNull null,
                 date = date,
@@ -205,6 +210,12 @@ internal object CalendarResponseParser {
                 type = row.string("workout_type") ?: "pool",
                 distanceMeters = row.number("planned_distance_m"),
                 status = status,
+                durationMs = row.number("planned_duration_ms")?.toLong(),
+                poolLengthMeters = row.number("pool_length_m"),
+                poolCourse = row.string("pool_course"),
+                primaryStroke = row.string("primary_stroke"),
+                instructions = row.string("workout_instructions"),
+                completedWorkoutId = row.number("completed_workout_id")?.toLong(),
             )
         }
         val events = (root["events"]?.jsonArray ?: JsonArray(emptyList())).mapNotNull { element ->

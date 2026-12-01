@@ -46,13 +46,24 @@ class ScreenCacheCodecTest {
             workouts = listOf(
                 DashboardWorkout(4L, "open_water", ZonedDateTime.parse("2026-11-22T08:10:00-07:00[America/Denver]"), null, null, null, null, null),
             ),
-            plans = listOf(CalendarPlan(8L, LocalDate.parse("2026-11-23"), "06:00", "Intervals", "pool", 2000.0, "planned")),
+            plans = listOf(CalendarPlan(
+                8L, LocalDate.parse("2026-11-23"), "06:00", "Intervals", "pool", 2000.0, "planned",
+                1_800_000L, 25.0, "m", "FR", "6 x 200 freestyle", 19L,
+            )),
             events = listOf(CalendarEvent(9L, LocalDate.parse("2026-11-24"), "09:00", "Masters meet", "Aquatic center")),
         )
 
         val decoded = ScreenCacheCodec.decodeCalendar(ScreenCacheCodec.encodeCalendar(ScreenCacheCodec.calendarSnapshot(original)))
 
         assertEquals(original, ScreenCacheCodec.calendarData(decoded))
+    }
+
+    @Test fun legacyCalendarPlanCacheDefaultsNewDetailFields() {
+        val legacy = """{"id":8,"date":"2026-11-23","startTime":"06:00","title":"Intervals","type":"pool","distanceMeters":2000.0,"status":"planned"}"""
+        val decoded = kotlinx.serialization.json.Json.decodeFromString<CachedCalendarPlan>(legacy).toPlan()
+        assertEquals(8L, decoded.id)
+        assertEquals(null, decoded.instructions)
+        assertEquals(null, decoded.durationMs)
     }
 
     @Test fun cacheFreshnessExpiresAtFiveMinutesAndCalendarRangesHaveDistinctKeys() {
