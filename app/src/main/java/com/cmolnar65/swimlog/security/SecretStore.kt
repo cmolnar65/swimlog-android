@@ -6,6 +6,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -62,6 +63,16 @@ class SecretStore(context: Context) {
 
     fun endpoint(): String? = prefs.getString("endpoint", null)
 
+    fun cachePartition(): String? = prefs.getString("cache_partition", null)
+
+    fun ensureCachePartition(): String = cachePartition() ?: UUID.randomUUID().toString().also { partition ->
+        prefs.edit().putString("cache_partition", partition).apply()
+    }
+
+    fun rotateCachePartition(): String = UUID.randomUUID().toString().also { partition ->
+        prefs.edit().putString("cache_partition", partition).apply()
+    }
+
     fun clearEndpoint() { prefs.edit().remove("endpoint").apply() }
 
     fun token(): String? {
@@ -75,7 +86,7 @@ class SecretStore(context: Context) {
     fun hasHealthConnectScope(): Boolean = isAppToken() && "health_connect:write" in appScopes()
 
     fun clearToken() {
-        prefs.edit().remove("token_iv").remove("token_ciphertext").remove("app_scopes").apply()
+        prefs.edit().remove("token_iv").remove("token_ciphertext").remove("app_scopes").remove("cache_partition").apply()
     }
 
     fun clear() { prefs.edit().clear().apply() }

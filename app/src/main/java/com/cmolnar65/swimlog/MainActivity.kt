@@ -25,6 +25,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.PermissionController
@@ -50,6 +51,10 @@ import com.cmolnar65.swimlog.account.DashboardWorkout
 import com.cmolnar65.swimlog.account.DisplayUnits
 import com.cmolnar65.swimlog.account.PlannedWorkoutSummary
 import com.cmolnar65.swimlog.account.UnitFormatter
+import com.cmolnar65.swimlog.cache.CachePolicy
+import com.cmolnar65.swimlog.cache.LocalServerCache
+import com.cmolnar65.swimlog.cache.ScreenCacheCodec
+import com.cmolnar65.swimlog.cache.DashboardSnapshot
 import com.cmolnar65.swimlog.security.SecretStore
 import com.cmolnar65.swimlog.sync.HealthConnectPermissions
 import com.cmolnar65.swimlog.sync.HealthReader
@@ -70,11 +75,19 @@ import kotlinx.serialization.json.jsonObject
 class MainActivity : ComponentActivity() {
     private val secretStore by lazy { SecretStore(this) }
     private val appApi by lazy { AppApiClient() }
+    private val serverCache by lazy { LocalServerCache(applicationContext) }
     private lateinit var page: LinearLayout
     private lateinit var status: TextView
     private var currentTab = Tab.HOME
     private var dashboard: DashboardData? = null
     private var dashboardLoading = false
+    private var dashboardRequestId = 0
+    private var dashboardFetchedAt = 0L
+    private var cachePrimed = false
+    private var cachePrimeStarted = false
+    private var cachePartition: String? = null
+    private var refreshFailed = false
+    private var swipeRefreshLayout: SwipeRefreshLayout? = null
     private var landActivitiesAvailable = false
     private var configuredWeekStart = DayOfWeek.SUNDAY
     private var showingMonth = false
@@ -82,6 +95,7 @@ class MainActivity : ComponentActivity() {
     private var selectedCalendarDate: LocalDate? = null
     private var calendarData: CalendarData? = null
     private var calendarDataRange: CalendarDateRange? = null
+    private var calendarFetchedAt = 0L
     private var calendarLoadingRange: CalendarDateRange? = null
     private var calendarError: String? = null
     private var calendarRequestId = 0
@@ -129,8 +143,14 @@ class MainActivity : ComponentActivity() {
         window.navigationBarColor = WHITE
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         showScreen(Tab.HOME)
+        primeLocalCache()
         handleAuthorizationRedirect(intent?.dataString)
         intent?.let { setIntent(Intent(it).apply { data = null }) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshStaleScreenData()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -148,7 +168,13 @@ class MainActivity : ComponentActivity() {
         }
         page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(this).apply { isFillViewport = true; addView(page) }
-        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        val swipe = SwipeRefreshLayout(this).apply {
+            setColorSchemeColors(BLUE, CYAN)
+            setOnRefreshListener { refreshVisibleData() }
+            addView(scroll, ViewGroup.LayoutParams(-1, -1))
+        }
+        swipeRefreshLayout = swipe
+        root.addView(swipe, LinearLayout.LayoutParams(-1, 0, 1f))
         val nav = bottomNavigation()
         root.addView(nav, matchWidth())
         val baseBottomPadding = dp(8)
@@ -164,11 +190,14 @@ class MainActivity : ComponentActivity() {
             Tab.WORKOUTS -> renderWorkouts()
             Tab.SETTINGS -> renderSettings()
         }
+        updateRefreshIndicator()
+        if (cachePrimed) refreshStaleScreenData()
     }
 
     private fun renderDashboard() {
         page.removeAllViews()
         page.addView(header("Dashboard"))
+        addFreshnessRow()
         dashboard?.let { page.addView(TextView(this).apply {
             text = "Good ${if (java.time.LocalTime.now().hour < 12) "morning" else if (java.time.LocalTime.now().hour < 17) "afternoon" else "evening"}, ${it.displayName}"
             textSize = 23f
@@ -187,9 +216,10 @@ class MainActivity : ComponentActivity() {
             val info = dashboard
             if (info == null) {
                 val loading = card()
-                loading.addView(title("Loading your dashboard…"))
+                loading.addView(title(if (dashboardLoading) "Loading your dashboard…" else "Dashboard unavailable"))
+                if (!dashboardLoading && statusText.isNotBlank()) loading.addView(actionButton("Retry dashboard") { statusText = ""; loadDashboard(force = true) })
                 page.addView(loading, cardParams())
-                if (statusText.isBlank()) loadDashboard() else page.addView(actionButton("Retry dashboard") { statusText = ""; renderDashboard() }, cardParams())
+                if (!dashboardLoading && statusText.isBlank()) loadDashboard()
             } else {
                 page.addView(summaryCard(info), cardParams())
                 page.addView(plannedCard(info.planned), cardParams())
@@ -210,6 +240,7 @@ class MainActivity : ComponentActivity() {
         page.removeAllViews()
         if (secretStore.isAppToken() && dashboard == null && statusText.isBlank()) loadDashboard()
         page.addView(header("Settings"))
+        addFreshnessRow()
 
         val account = card()
         account.addView(sectionLabel("ACCOUNT"))
@@ -223,8 +254,8 @@ class MainActivity : ComponentActivity() {
         val units = card()
         units.addView(sectionLabel("DISPLAY UNITS"))
         units.addView(body("Changes are saved to your Swim Log account."))
-        if (secretStore.isAppToken() && dashboard == null && statusText.isNotBlank()) {
-            units.addView(actionButton("Retry loading account settings") { statusText = ""; renderSettings() })
+        if (secretStore.isAppToken() && dashboard == null && !dashboardLoading && statusText.isNotBlank()) {
+            units.addView(actionButton("Retry loading account settings") { statusText = ""; loadDashboard(force = true) })
         }
         val current = dashboard?.units ?: DisplayUnits()
         addUnitSelector(units, "Swimming course", "swim_course", current.swimCourse, listOf("m", "yd"))
@@ -274,6 +305,7 @@ class MainActivity : ComponentActivity() {
     private fun renderCalendar() {
         page.removeAllViews()
         page.addView(header("Calendar"))
+        addFreshnessRow()
         if (!secretStore.isAppToken()) {
             val connect = card()
             connect.addView(title("Connect your Swim Log account"))
@@ -287,10 +319,10 @@ class MainActivity : ComponentActivity() {
         val info = dashboard
         if (info == null) {
             val loading = card()
-            loading.addView(title(if (statusText.isBlank()) "Loading your account…" else "Calendar is waiting for account data"))
-            if (statusText.isNotBlank()) loading.addView(actionButton("Retry loading account") { statusText = ""; loadDashboard() })
+            loading.addView(title(if (dashboardLoading || statusText.isBlank()) "Loading your account…" else "Calendar is waiting for account data"))
+            if (!dashboardLoading && statusText.isNotBlank()) loading.addView(actionButton("Retry loading account") { statusText = ""; loadDashboard(force = true) })
             page.addView(loading, cardParams())
-            if (statusText.isBlank()) loadDashboard()
+            if (!dashboardLoading && statusText.isBlank()) loadDashboard()
             addStatus()
             return
         }
@@ -324,6 +356,7 @@ class MainActivity : ComponentActivity() {
     private fun renderWorkouts() {
         page.removeAllViews()
         page.addView(header("Workouts"))
+        addFreshnessRow()
         if (!secretStore.isAppToken()) {
             val connect = card()
             connect.addView(title("Connect your Swim Log account"))
@@ -334,10 +367,10 @@ class MainActivity : ComponentActivity() {
             val info = dashboard
             if (info == null) {
                 val loading = card()
-                loading.addView(title(if (statusText.isBlank()) "Loading workouts…" else "Workouts are unavailable"))
-                if (statusText.isNotBlank()) loading.addView(actionButton("Retry loading workouts") { statusText = ""; loadDashboard() })
+                loading.addView(title(if (dashboardLoading || statusText.isBlank()) "Loading workouts…" else "Workouts are unavailable"))
+                if (!dashboardLoading && statusText.isNotBlank()) loading.addView(actionButton("Retry loading workouts") { statusText = ""; loadDashboard(force = true) })
                 page.addView(loading, cardParams())
-                if (statusText.isBlank()) loadDashboard()
+                if (!dashboardLoading && statusText.isBlank()) loadDashboard()
             } else {
                 val summary = card()
                 summary.addView(sectionLabel("LAST 30 DAYS"))
@@ -845,9 +878,42 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun addStatus() {
-        if (statusText.isBlank()) return
-        status = TextView(this).apply { text = statusText; setTextColor(TEXT); textSize = 13f; setPadding(dp(20), dp(12), dp(20), dp(12)) }
-        page.addView(status, cardParams())
+        if (statusText.isNotBlank()) {
+            status = TextView(this).apply { text = statusText; setTextColor(TEXT); textSize = 13f; setPadding(dp(20), dp(12), dp(20), dp(8)) }
+            page.addView(status, cardParams())
+        }
+        if (refreshFailed && secretStore.isAppToken() && (dashboard != null || calendarData != null)) {
+            page.addView(actionButton("Retry refresh") { statusText = ""; refreshVisibleData() }, cardParams())
+        }
+    }
+
+    private fun addFreshnessRow() {
+        if (!secretStore.isAppToken()) return
+        val savedAt = if (currentTab == Tab.CALENDAR) calendarFetchedAt else dashboardFetchedAt
+        val isUpdating = dashboardLoading || (currentTab == Tab.CALENDAR && calendarLoadingRange != null)
+        val message = when {
+            isUpdating && savedAt > 0 -> "Updating · last updated ${formatSavedTime(savedAt)}"
+            isUpdating -> "Loading your Swim Log data…"
+            savedAt > 0 -> "Last updated ${formatSavedTime(savedAt)} · Swipe down to refresh"
+            cachePrimed -> "Loading your Swim Log data…"
+            else -> ""
+        }
+        if (message.isBlank()) return
+        page.addView(TextView(this).apply {
+            text = message
+            textSize = 12f
+            setTextColor(MUTED)
+            setPadding(dp(20), dp(5), dp(20), dp(5))
+        })
+    }
+
+    private fun formatSavedTime(savedAt: Long): String =
+        java.time.Instant.ofEpochMilli(savedAt).atZone(ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("MMM d, h:mm a", Locale.getDefault()))
+
+    private fun updateRefreshIndicator() {
+        swipeRefreshLayout?.isRefreshing = dashboardLoading ||
+            (currentTab == Tab.CALENDAR && calendarLoadingRange != null)
     }
 
     private fun refreshCurrentScreen() {
@@ -863,15 +929,108 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun loadCalendar(range: CalendarDateRange) {
-        if (calendarDataRange == range || calendarLoadingRange == range) return
+    private fun primeLocalCache() {
+        if (cachePrimeStarted) return
+        cachePrimeStarted = true
+        lifecycleScope.launch {
+            val site = secretStore.endpoint()
+            val token = secretStore.token()
+            try {
+                if (site != null && token != null && secretStore.isAppToken()) {
+                    val partition = secretStore.ensureCachePartition()
+                    cachePartition = partition
+                    val dashboardKey = CachePolicy.dashboardKey(partition)
+                    val entry = serverCache.read(dashboardKey)
+                    if (entry != null && isCurrentConnection(site, token) && cachePartition == partition) {
+                        runCatching {
+                            val snapshot = ScreenCacheCodec.decodeDashboard(entry.value)
+                            snapshot to ScreenCacheCodec.dashboardData(snapshot)
+                        }.onSuccess { (snapshot, data) ->
+                                dashboard = data
+                                configuredWeekStart = parseWeekStart(snapshot.firstDayOfWeek)
+                                landActivitiesAvailable = snapshot.landActivitiesAvailable
+                                dashboardFetchedAt = entry.savedAtMillis
+                            }
+                            .onFailure { serverCache.delete(dashboardKey) }
+                    }
+                } else {
+                    cachePartition = null
+                    serverCache.clearAll()
+                }
+            } catch (_: Exception) {
+                // A missing/unavailable cache must never prevent the normal server load.
+            }
+            cachePrimed = true
+            renderCurrentTab()
+            refreshStaleScreenData()
+        }
+    }
+
+    private fun refreshStaleScreenData() {
+        if (!cachePrimed || !secretStore.isAppToken()) return
+        loadDashboard()
+        if (currentTab == Tab.CALENDAR && dashboard != null) {
+            val date = calendarCursor()
+            loadCalendar(CalendarDateRanges.visible(date, calendarMonthMode, configuredWeekStart))
+        }
+    }
+
+    private fun refreshVisibleData() {
+        if (!secretStore.isAppToken()) {
+            updateRefreshIndicator()
+            return
+        }
+        refreshFailed = false
+        statusText = ""
+        if (currentTab == Tab.CALENDAR && dashboard != null) {
+            val date = calendarCursor()
+            loadCalendar(CalendarDateRanges.visible(date, calendarMonthMode, configuredWeekStart), force = true)
+        }
+        loadDashboard(force = true)
+        renderCurrentTab()
+        updateRefreshIndicator()
+    }
+
+    private fun isCurrentConnection(site: String, token: String): Boolean =
+        secretStore.endpoint() == site && secretStore.token() == token && secretStore.isAppToken()
+
+    private fun parseWeekStart(value: String): DayOfWeek = when (value) {
+        "monday" -> DayOfWeek.MONDAY
+        "saturday" -> DayOfWeek.SATURDAY
+        else -> DayOfWeek.SUNDAY
+    }
+
+    private fun loadCalendar(range: CalendarDateRange, force: Boolean = false) {
+        if (!cachePrimed || calendarLoadingRange == range) return
+        if (!force && calendarDataRange == range && CachePolicy.isFresh(calendarFetchedAt, System.currentTimeMillis())) return
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val partition = cachePartition ?: secretStore.ensureCachePartition().also { cachePartition = it }
         val requestId = ++calendarRequestId
+        val cacheKey = CachePolicy.calendarKey(partition, range)
         calendarLoadingRange = range
         calendarError = null
+        refreshFailed = false
+        updateRefreshIndicator()
         lifecycleScope.launch {
             try {
-                val site = secretStore.endpoint() ?: throw AppApiRequestException()
-                val token = secretStore.token() ?: throw AppApiRequestException()
+                if (!force) {
+                    val cached = runCatching { serverCache.read(cacheKey) }.getOrNull()
+                    if (requestId != calendarRequestId || !isCurrentConnection(site, token)) return@launch
+                    if (cached != null) {
+                        val cachedData = runCatching {
+                            ScreenCacheCodec.calendarData(ScreenCacheCodec.decodeCalendar(cached.value))
+                        }.getOrNull()
+                        if (cachedData == null) runCatching { serverCache.delete(cacheKey) } else {
+                            calendarData = cachedData
+                            calendarDataRange = range
+                            calendarFetchedAt = cached.savedAtMillis
+                            if (currentTab == Tab.CALENDAR) renderCalendar()
+                            if (CachePolicy.isFresh(cached.savedAtMillis, System.currentTimeMillis())) return@launch
+                        }
+                    }
+                }
+
                 val zone = dashboard?.zone ?: ZoneId.systemDefault()
                 val raw = appApi.get(site, token, "calendar?start=${range.start}&end=${range.endInclusive}")
                 var result = CalendarResponseParser.parse(raw, zone)
@@ -889,47 +1048,65 @@ class MainActivity : ComponentActivity() {
                     }
                     result = result.copy(workouts = workouts.distinctBy { it.id }.sortedByDescending { it.start })
                 }
-                if (requestId != calendarRequestId) return@launch
+                if (requestId != calendarRequestId || !isCurrentConnection(site, token)) return@launch
                 calendarData = result
                 calendarDataRange = range
+                calendarFetchedAt = System.currentTimeMillis()
                 calendarError = null
+                refreshFailed = false
+                statusText = ""
+                runCatching { serverCache.write(cacheKey, ScreenCacheCodec.encodeCalendar(ScreenCacheCodec.calendarSnapshot(result)), calendarFetchedAt) }
             } catch (_: AppApiNetworkException) {
-                if (requestId == calendarRequestId) calendarError = "Check your connection, then retry."
+                if (requestId == calendarRequestId && isCurrentConnection(site, token)) {
+                    calendarError = "Check your connection, then retry."
+                    if (calendarDataRange == range) statusText = "Calendar refresh failed. Showing saved results."
+                    refreshFailed = true
+                }
             } catch (failure: AppApiRequestException) {
-                if (requestId == calendarRequestId) {
+                if (requestId == calendarRequestId && isCurrentConnection(site, token)) {
                     calendarError = if (failure.status == 403) "Swim Log denied calendar access. Check the account's REST API Access setting." else "Try again in a moment."
+                    if (calendarDataRange == range) statusText = "Calendar refresh failed. Showing saved results."
+                    refreshFailed = true
                 }
             } catch (_: Exception) {
-                if (requestId == calendarRequestId) calendarError = "Try again in a moment."
+                if (requestId == calendarRequestId && isCurrentConnection(site, token)) {
+                    calendarError = "Try again in a moment."
+                    if (calendarDataRange == range) statusText = "Calendar refresh failed. Showing saved results."
+                    refreshFailed = true
+                }
             } finally {
                 if (requestId == calendarRequestId) {
                     calendarLoadingRange = null
+                    updateRefreshIndicator()
                     if (currentTab == Tab.CALENDAR) renderCalendar()
                 }
             }
         }
     }
 
-    private fun loadDashboard() {
-        if (dashboardLoading) return
+    private fun loadDashboard(force: Boolean = false) {
+        if (!cachePrimed || dashboardLoading) return
+        if (!force && dashboard != null && CachePolicy.isFresh(dashboardFetchedAt, System.currentTimeMillis())) return
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val partition = cachePartition ?: secretStore.ensureCachePartition().also { cachePartition = it }
+        val requestId = ++dashboardRequestId
         dashboardLoading = true
+        refreshFailed = false
+        if (dashboard == null) statusText = "Loading your Swim Log data…"
+        updateRefreshIndicator()
+        renderCurrentTab()
         lifecycleScope.launch {
             try {
-                val site = secretStore.endpoint() ?: throw AppApiRequestException()
-                val token = secretStore.token() ?: run { dashboardLoading = false; return@launch }
                 val meRaw = appApi.get(site, token, "me")
                 val (name, zoneAndUnits) = DashboardResponseParser.parseMe(meRaw)
                 val (zone, units) = zoneAndUnits
                 val today = LocalDate.now(zone)
                 val start = today.minusDays(30)
                 val me = Json.parseToJsonElement(meRaw).jsonObject
-                configuredWeekStart = when (me["preferences"]?.jsonObject?.get("calendar_first_day")?.toString()?.trim('"')) {
-                    "monday" -> DayOfWeek.MONDAY
-                    "saturday" -> DayOfWeek.SATURDAY
-                    else -> DayOfWeek.SUNDAY
-                }
+                val firstDay = me["preferences"]?.jsonObject?.get("calendar_first_day")?.toString()?.trim('"')
+                    ?.takeIf { it in setOf("monday", "saturday") } ?: "sunday"
                 val land = me["capabilities"]?.jsonObject?.get("land_activities")?.toString() == "true"
-                landActivitiesAvailable = land
                 val workoutRows = mutableListOf<DashboardWorkout>()
                 var pageNumber = 1
                 while (pageNumber <= 10) {
@@ -944,23 +1121,37 @@ class MainActivity : ComponentActivity() {
                 }
                 val upcomingRaw = appApi.get(site, token, "planned-workouts?start=$today&end=${today.plusDays(15)}")
                 val planned = DashboardResponseParser.parsePlanned(upcomingRaw)
+                if (requestId != dashboardRequestId || !isCurrentConnection(site, token)) return@launch
+                configuredWeekStart = parseWeekStart(firstDay)
+                landActivitiesAvailable = land
                 dashboard = DashboardData(name, zone, units, workoutRows, planned)
+                dashboardFetchedAt = System.currentTimeMillis()
                 statusText = ""
-                renderCurrentTab()
+                refreshFailed = false
+                val snapshot: DashboardSnapshot = ScreenCacheCodec.dashboardSnapshot(dashboard!!, firstDay, land)
+                runCatching { serverCache.write(CachePolicy.dashboardKey(partition), ScreenCacheCodec.encodeDashboard(snapshot), dashboardFetchedAt) }
             } catch (_: AppApiNetworkException) {
-                dashboardLoading = false
-                statusText = "Could not reach Swim Log. Check your connection and try again."
-                renderCurrentTab()
+                if (requestId == dashboardRequestId && isCurrentConnection(site, token)) {
+                    statusText = if (dashboard != null) "Could not refresh. Showing the last loaded data." else "Could not reach Swim Log. Check your connection and try again."
+                    refreshFailed = true
+                }
             } catch (failure: AppApiRequestException) {
-                dashboardLoading = false
-                statusText = if (failure.status == 403) "Swim Log access is unavailable. Check REST API Access in your Swim Log account settings." else "Could not load your dashboard. Try again later."
-                renderCurrentTab()
+                if (requestId == dashboardRequestId && isCurrentConnection(site, token)) {
+                    statusText = if (failure.status == 403) "Swim Log access is unavailable. Check REST API Access in your Swim Log account settings." else "Could not load your dashboard. Try again later."
+                    refreshFailed = true
+                }
             } catch (_: Exception) {
-                dashboardLoading = false
-                statusText = "Could not load your dashboard. Try again later."
-                renderCurrentTab()
+                if (requestId == dashboardRequestId && isCurrentConnection(site, token)) {
+                    statusText = if (dashboard != null) "Could not refresh. Showing the last loaded data." else "Could not load your dashboard. Try again later."
+                    refreshFailed = true
+                }
+            } finally {
+                if (requestId == dashboardRequestId) {
+                    dashboardLoading = false
+                    updateRefreshIndicator()
+                    renderCurrentTab()
+                }
             }
-            dashboardLoading = false
         }
     }
 
@@ -1040,8 +1231,21 @@ class MainActivity : ComponentActivity() {
                         val site = secretStore.endpoint() ?: throw AppApiRequestException()
                         val grant = appApi.exchange(site, callback.value, verifier, currentToken)
                         if (incremental && (grant.token != currentToken || "health_connect:write" !in grant.scopes)) throw AppApiRequestException()
+                        if (!incremental) {
+                            dashboardRequestId++
+                            dashboardLoading = false
+                            calendarRequestId++
+                            calendarLoadingRange = null
+                            runCatching { serverCache.clearAll() }
+                            cachePartition = secretStore.rotateCachePartition()
+                            dashboard = null
+                            dashboardFetchedAt = 0L
+                            calendarData = null
+                            calendarDataRange = null
+                            calendarFetchedAt = 0L
+                            landActivitiesAvailable = false
+                        }
                         secretStore.saveAppToken(grant.token, grant.scopes)
-                        dashboard = null
                         if (incremental) {
                             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(HC_ENABLED, true).apply()
                             statusText = "Health Connect upload is authorized. Choose Android read permissions next."
@@ -1093,12 +1297,19 @@ class MainActivity : ComponentActivity() {
     private fun disconnectAccount() {
         secretStore.clearToken()
         secretStore.clearEndpoint()
+        cachePartition = null
+        dashboardRequestId++
+        dashboardLoading = false
         dashboard = null
+        dashboardFetchedAt = 0L
         landActivitiesAvailable = false
         calendarRequestId++
         calendarLoadingRange = null
         calendarData = null
         calendarDataRange = null
+        calendarFetchedAt = 0L
+        refreshFailed = false
+        lifecycleScope.launch { runCatching { serverCache.clearAll() } }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(HC_ENABLED, false).putBoolean(HC_BACKGROUND, false).apply()
         SyncWorker.cancel(this)
         statusText = "This device was disconnected. Revoke the app token in Swim Log settings to invalidate server access."
@@ -1229,6 +1440,8 @@ class MainActivity : ComponentActivity() {
 
     private fun saveUnits(changes: Map<String, Any>) {
         val token = secretStore.token() ?: return
+        val site = secretStore.endpoint() ?: return
+        val partition = cachePartition ?: secretStore.ensureCachePartition().also { cachePartition = it }
         val payload = Json.encodeToString(kotlinx.serialization.json.buildJsonObject {
             put("units", kotlinx.serialization.json.buildJsonObject {
                 changes.forEach { (key, value) -> when (value) {
@@ -1240,12 +1453,26 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             updatingSettings = true
             try {
-                val site = secretStore.endpoint() ?: throw AppApiRequestException()
                 val response = appApi.patchPreferences(site, token, payload)
+                if (!isCurrentConnection(site, token) || cachePartition != partition) {
+                    updatingSettings = false
+                    return@launch
+                }
                 val (name, zoneAndUnits) = DashboardResponseParser.parseMe(response)
                 val existing = dashboard
                 dashboard = DashboardData(name, zoneAndUnits.first, zoneAndUnits.second, existing?.workouts.orEmpty(), existing?.planned)
+                dashboardFetchedAt = System.currentTimeMillis()
+                dashboard?.let { data ->
+                    val firstDay = when (configuredWeekStart) {
+                        DayOfWeek.MONDAY -> "monday"
+                        DayOfWeek.SATURDAY -> "saturday"
+                        else -> "sunday"
+                    }
+                    val snapshot = ScreenCacheCodec.dashboardSnapshot(data, firstDay, landActivitiesAvailable)
+                    runCatching { serverCache.write(CachePolicy.dashboardKey(partition), ScreenCacheCodec.encodeDashboard(snapshot), dashboardFetchedAt) }
+                }
                 statusText = "Display preferences saved."
+                refreshFailed = false
             } catch (_: Exception) { statusText = "Could not save display units. Check your connection and try again." }
             updatingSettings = false
             showScreen(Tab.SETTINGS)
