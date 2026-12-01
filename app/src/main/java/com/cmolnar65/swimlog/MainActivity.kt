@@ -236,15 +236,8 @@ class MainActivity : ComponentActivity() {
                 page.addView(plannedCard(info.planned), cardParams())
                 page.addView(recentCard(info.recentWorkouts(showSwimOnlyRecentWorkouts()), info.units), cardParams())
             }
-            page.addView(healthConnectCard(), cardParams())
         }
         addStatus()
-        page.addView(TextView(this).apply {
-            text = "Health data is read only when you choose to sync. Workout and measurement uploads are private to your Swim Log account."
-            setTextColor(MUTED)
-            textSize = 12f
-            setPadding(dp(20), dp(4), dp(20), dp(20))
-        })
     }
 
     private fun renderSettings() {
@@ -291,8 +284,19 @@ class MainActivity : ComponentActivity() {
 
         val hc = card()
         hc.addView(sectionLabel("HEALTH CONNECT"))
-        hc.addView(title("Optional workout and measurement sync"))
-        hc.addView(body("Health Connect upload permission is requested only when you turn this on. Android will then let you choose which data types Swim Log can read."))
+        val healthStatus = HealthConnectStatusPresentation.from(
+            enabled = healthConnectEnabled(),
+            lastSyncSummary = if (secretStore.isAppToken()) {
+                getSharedPreferences("sync_summary", MODE_PRIVATE).getString("last", null)
+            } else null,
+        )
+        hc.addView(title(healthStatus.title))
+        hc.addView(body(healthStatus.description))
+        healthStatus.lastSyncSummary?.let { summary ->
+            hc.addView(sectionLabel("LAST SYNC"))
+            hc.addView(body(summary))
+        }
+        hc.addView(body("Health Connect upload permission is requested only when you enable sync. Android then lets you choose which data types Swim Log can read."))
         hc.addView(toggleRow("Enable Health Connect sync", healthConnectEnabled(), enabled = true) { checked ->
             setHealthConnectEnabled(checked)
         })
@@ -699,14 +703,6 @@ class MainActivity : ComponentActivity() {
                 addView(TextView(this@MainActivity).apply { text = distance; textSize = 14f; setTextColor(NAVY); gravity = Gravity.CENTER_VERTICAL })
             })
         }
-    }
-
-    private fun healthConnectCard(): View = card().apply {
-        addView(sectionLabel("HEALTH CONNECT"))
-        addView(title(if (healthConnectEnabled()) "Sync is enabled" else "Sync is off"))
-        addView(body(if (healthConnectEnabled()) "Selected Health Connect records can be sent to your private Swim Log account." else "Enable Health Connect sync in Settings whenever you are ready."))
-        getSharedPreferences("sync_summary", MODE_PRIVATE).getString("last", null)?.let { addView(body(it)) }
-        if (healthConnectEnabled()) addView(actionButton("Sync now") { syncNow() })
     }
 
     private fun bottomNavigation(): View {
