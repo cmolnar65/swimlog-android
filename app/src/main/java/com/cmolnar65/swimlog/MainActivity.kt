@@ -23,6 +23,7 @@ import android.widget.ArrayAdapter
 import android.widget.Switch
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import androidx.core.view.ViewCompat
@@ -91,6 +92,7 @@ class MainActivity : ComponentActivity() {
     private val workoutUploadQueue by lazy { WorkoutUploadQueue(applicationContext) }
     private lateinit var page: LinearLayout
     private lateinit var status: TextView
+    private lateinit var workoutDetailBackCallback: OnBackPressedCallback
     private var currentTab = Tab.HOME
     private var dashboard: DashboardData? = null
     private var dashboardLoading = false
@@ -176,6 +178,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        workoutDetailBackCallback = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() = closeWorkoutDetails()
+        }
+        onBackPressedDispatcher.addCallback(this, workoutDetailBackCallback)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = NAVY
         window.navigationBarColor = WHITE
@@ -198,20 +204,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Deprecated("Deprecated in Android API; kept here to return from workout detail to the list")
-    override fun onBackPressed() {
-        if (currentTab == Tab.WORKOUTS && selectedWorkout != null) {
-            workoutDetailRequestId++
-            selectedWorkout = null
-            workoutDetailSections = null
-            workoutDetailError = null
-            workoutDetailLoading = false
-            renderWorkouts()
-        } else {
-            super.onBackPressed()
-        }
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -221,6 +213,9 @@ class MainActivity : ComponentActivity() {
 
     private fun showScreen(tab: Tab) {
         currentTab = tab
+        if (::workoutDetailBackCallback.isInitialized) {
+            workoutDetailBackCallback.isEnabled = tab == Tab.WORKOUTS && selectedWorkout != null
+        }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(NAVY)
@@ -839,6 +834,7 @@ class MainActivity : ComponentActivity() {
 
     private fun openWorkoutDetails(workout: DashboardWorkout) {
         selectedWorkout = workout
+        workoutDetailBackCallback.isEnabled = currentTab == Tab.WORKOUTS
         workoutDetailSections = null
         workoutDetailError = null
         workoutDetailLoading = false
@@ -846,14 +842,18 @@ class MainActivity : ComponentActivity() {
         loadWorkoutDetails(workout.id)
     }
 
+    private fun closeWorkoutDetails() {
+        workoutDetailRequestId++
+        selectedWorkout = null
+        workoutDetailSections = null
+        workoutDetailError = null
+        workoutDetailLoading = false
+        workoutDetailBackCallback.isEnabled = false
+        renderWorkouts()
+    }
+
     private fun renderWorkoutDetails(workout: DashboardWorkout, units: DisplayUnits) {
-        page.addView(actionButton("‹  Back to workouts") {
-            workoutDetailRequestId++
-            selectedWorkout = null
-            workoutDetailSections = null
-            workoutDetailError = null
-            renderWorkouts()
-        }, cardParams())
+        page.addView(actionButton("‹  Back to workouts") { closeWorkoutDetails() }, cardParams())
         page.addView(card().apply {
             addView(sectionLabel("WORKOUT"))
             addView(title(activityLabel(workout.type)))
