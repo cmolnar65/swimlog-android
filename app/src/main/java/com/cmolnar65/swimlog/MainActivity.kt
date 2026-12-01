@@ -2395,8 +2395,7 @@ class MainActivity : ComponentActivity() {
         fun confirmChange(item: StructuredPrescription?) {
             val confirmation = AlertDialog.Builder(this)
                 .setTitle(if (item == null) "Remove prescription link?" else "Link ${item.title}?")
-                .setMessage(item?.lines?.joinToString("
-") ?: "The prescription stays in your library.")
+                .setMessage(item?.lines?.joinToString("\n") ?: "The prescription stays in your library.")
                 .setNegativeButton("Back", null)
                 .setPositiveButton(if (item == null) "Remove link" else "Link", null)
                 .show()
