@@ -73,18 +73,25 @@ class WorkoutDetailParserTest {
         val sections = WorkoutDetailParser.parse(
             """{"workout_type":"pool","workout_start":"2026-11-01T09:00:00-06:00",
               "workout_end":"2026-11-01T09:01:30-06:00","elapsed_time_ms":90000,
-              "average_heart_rate":120,"pool_length_m":25,"device_model":"Watch",
-              "analytics":{"active_percent":80,"non_moving_time_ms":18000},
-              "heart_rate_zones":[{"zone":"Z2","duration_ms":40000}]}""",
+              "average_heart_rate":120,"pool_length_m":25,"device_model":"Watch"}""",
         )
 
-        val extra = sections.single { it.title == "More workout details" }
+        assertEquals(listOf("More workout details"), sections.map { it.title })
+        val extra = sections.first()
         assertTrue(extra.collapsedByDefault)
         assertEquals(
             listOf("Finished: 2026-11-01T09:01:30-06:00", "Pool length: 25 m", "Device Model: Watch"),
             extra.rows,
         )
-        assertTrue(sections.single { it.title == "Analytics" }.collapsedByDefault)
-        assertTrue(sections.single { it.title == "Heart rate zones" }.collapsedByDefault)
+    }
+
+    @Test fun analyticsAndHeartRateZoneRowsAreCollapsed() {
+        val sections = WorkoutDetailParser.parse(
+            """{"analytics":{"active_percent":80,"non_moving_time_ms":18000},
+              "heart_rate_zones":[{"zone":"Z2","duration_ms":40000}]}""",
+        )
+
+        assertEquals(listOf("Analytics", "Heart rate zones"), sections.map { it.title })
+        assertTrue(sections.all { it.collapsedByDefault })
     }
 }
