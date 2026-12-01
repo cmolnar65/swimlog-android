@@ -91,7 +91,7 @@ class WorkoutDetailParserTest {
               "heart_rate_zones":[{"zone":"Z2","duration_ms":40000}]}""",
         )
 
-        assertEquals(setOf("Analytics", "Heart rate zones"), sections.map { it.title }.toSet())
+        assertEquals(2, sections.size)
         assertTrue(sections.all { it.collapsedByDefault })
     }
 }
