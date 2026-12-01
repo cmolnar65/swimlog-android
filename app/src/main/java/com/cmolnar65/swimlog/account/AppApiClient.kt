@@ -31,10 +31,15 @@ internal data class WorkoutFileUploadResult(val status: WorkoutFileUploadStatus,
 internal object AppApiAuthorizationProtocol {
     const val CLIENT_ID = "swimlog_android_api"
     const val REDIRECT_URI = "com.cmolnar65.swimlog:/oauth2redirect"
-    private const val CODE_PATTERN = "slapia_[A-Za-z0-9_-]{43}_(?:-|h|l|hl|w)_[A-Za-z0-9_-]{43}"
+    private const val CODE_PATTERN = "slapia_[A-Za-z0-9_-]{43}_(?:-|h|l|hl|w|m)_[A-Za-z0-9_-]{43}"
     private const val TOKEN_PATTERN = "slapi_[0-9]{1,20}_[A-Za-z0-9_-]{43}"
 
     fun createRequest(site: String, incrementalHealthConnect: Boolean = false, random: SecureRandom = SecureRandom()): AppAuthorizationRequest {
+        return createRequestForScope(site, if (incrementalHealthConnect) "health_connect:write" else null, random)
+    }
+
+    fun createRequestForScope(site: String, incrementalScope: String?, random: SecureRandom = SecureRandom()): AppAuthorizationRequest {
+        require(incrementalScope == null || incrementalScope in setOf("health_connect:write", "health:write"))
         val origin = SwimLogSite.normalize(site)
         val verifier = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(random::nextBytes))
         val state = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(random::nextBytes))
@@ -50,7 +55,7 @@ internal object AppApiAuthorizationProtocol {
             "code_challenge_method" to "S256",
             "state" to state,
         )
-        if (incrementalHealthConnect) parameters["scope"] = "health_connect:write"
+        if (incrementalScope != null) parameters["scope"] = incrementalScope
         val query = parameters.entries.joinToString("&") { (k, v) -> "${encode(k)}=${encode(v)}" }
         return AppAuthorizationRequest(AppAuthorizationAttempt(state, verifier), "$origin/wp-admin/admin.php?$query")
     }
@@ -115,6 +120,9 @@ internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.
 
     suspend fun revokeHealthConnect(site: String, token: String): String =
         request(site, "/wp-json/swimlog/v1/me/health-connect-access", "DELETE", null, token)
+
+    suspend fun revokeManualHealthAccess(site: String, token: String): String =
+        request(site, "/wp-json/swimlog/v1/me/manual-health-access", "DELETE", null, token)
 
     suspend fun uploadWorkoutFile(
         site: String,

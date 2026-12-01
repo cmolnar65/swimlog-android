@@ -3,6 +3,7 @@ package com.cmolnar65.swimlog
 import android.content.Intent
 import android.app.AlertDialog
 import android.app.DatePickerDialog
+import android.app.TimePickerDialog
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -53,6 +54,9 @@ import com.cmolnar65.swimlog.account.CalendarResponseParser
 import com.cmolnar65.swimlog.account.GoalScreenLogic
 import com.cmolnar65.swimlog.account.SwimGoal
 import com.cmolnar65.swimlog.account.LocationResponseParser
+import com.cmolnar65.swimlog.account.ManualHealthDraft
+import com.cmolnar65.swimlog.account.ManualHealthReading
+import com.cmolnar65.swimlog.account.ManualHealthScreenModels
 import com.cmolnar65.swimlog.account.SwimLocation
 import com.cmolnar65.swimlog.account.DashboardData
 import com.cmolnar65.swimlog.account.DashboardResponseParser
@@ -122,6 +126,12 @@ class MainActivity : ComponentActivity() {
     private var calendarLoadingRange: CalendarDateRange? = null
     private var calendarError: String? = null
     private var calendarRequestId = 0
+    private var manualHealthReadings: List<ManualHealthReading> = emptyList()
+    private var manualHealthRange: CalendarDateRange? = null
+    private var manualHealthFetchedAt = 0L
+    private var manualHealthLoading = false
+    private var manualHealthError: String? = null
+    private var manualHealthRequestId = 0
     private var workoutFilters: WorkoutFilters? = null
     private var workoutRows: List<DashboardWorkout> = emptyList()
     private var workoutPage = 0
@@ -401,6 +411,17 @@ class MainActivity : ComponentActivity() {
         })
         if (healthConnectEnabled()) hc.addView(actionButton("Sync now") { syncNow() })
         page.addView(hc, cardParams())
+
+        val manualHealth = card()
+        manualHealth.addView(sectionLabel("MANUAL HEALTH ENTRIES"))
+        manualHealth.addView(title(if (secretStore.hasManualHealthScope()) "Manual entries enabled" else "Manual entries disabled"))
+        manualHealth.addView(body("This permission lets the app save and view only readings entered manually in the app. It does not grant access to Health Connect, Garmin, or iHealth measurements."))
+        if (secretStore.hasManualHealthScope()) {
+            manualHealth.addView(actionButton("Turn off manual health entries") { revokeManualHealthAccess() })
+        } else if (secretStore.isAppToken()) {
+            manualHealth.addView(actionButton("Enable manual health entries") { startAuthorizationForScope("health:write") })
+        }
+        page.addView(manualHealth, cardParams())
 
         if (secretStore.isAppToken()) {
             loadSyncHealth()
@@ -1162,6 +1183,7 @@ class MainActivity : ComponentActivity() {
         } else {
             page.addView(calendarGrid(visibleData, range, date), cardParams())
             page.addView(selectedDateDetails(visibleData, date))
+            if (secretStore.hasManualHealthScope()) loadManualHealthMeasurements(range)
         }
         addStatus()
     }
@@ -2003,7 +2025,187 @@ class MainActivity : ComponentActivity() {
             val details = listOfNotNull(event.startTime?.let(::formatCalendarTime), event.location).joinToString(" · ").ifBlank { "Event" }
             section.addView(calendarEntry(R.drawable.ic_calendar_marker, event.title, details), cardParams())
         }
+        section.addView(manualHealthSection(date), cardParams())
         return section
+    }
+
+    private fun manualHealthSection(date: LocalDate): View = card().apply {
+        addView(title("Health measurements"))
+        if (!secretStore.hasManualHealthScope()) {
+            addView(body("Add blood pressure, heart rate, or weight readings taken outside Health Connect."))
+            addView(actionButton("Enable manual health entries") { startAuthorizationForScope("health:write") })
+            return@apply
+        }
+        val readings = manualHealthReadings.filter { it.date == date }
+            .sortedBy { it.localTime?.toLocalTime() }
+        if (manualHealthRange != null && manualHealthRange != CalendarDateRanges.visible(calendarCursor(), calendarMonthMode, configuredWeekStart)) {
+            addView(body("Loading saved manual readings…"))
+        } else if (manualHealthLoading && manualHealthRange == null) {
+            addView(body("Loading saved manual readings…"))
+        } else if (manualHealthError != null && manualHealthRange == null) {
+            addView(body(manualHealthError.orEmpty()))
+        } else if (readings.isEmpty()) {
+            addView(body(if (manualHealthLoading) "Loading saved manual readings…" else "No manual readings for this day."))
+        } else {
+            readings.forEach { reading ->
+                val time = reading.localTime?.format(DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault()))
+                addView(body(listOfNotNull(formatManualHealthReading(reading), time).joinToString(" · ")).apply {
+                    setPadding(0, dp(5), 0, dp(5))
+                })
+            }
+        }
+        if (manualHealthError != null && manualHealthRange == null) {
+            addView(actionButton("Retry manual readings") {
+                manualHealthError = null
+                manualHealthRange = null
+                loadManualHealthMeasurements(CalendarDateRanges.visible(calendarCursor(), calendarMonthMode, configuredWeekStart), force = true)
+            })
+        }
+        addView(actionButton("Add measurement") { chooseManualHealthCategory(date) })
+    }
+
+    private fun formatManualHealthReading(reading: ManualHealthReading): String {
+        fun value(key: String): Double? = reading.values[key]?.value
+        return when (reading.category) {
+            "blood_pressure" -> {
+                val systolic = value("systolic")?.toInt() ?: return "Blood pressure"
+                val diastolic = value("diastolic")?.toInt() ?: return "Blood pressure"
+                "$systolic/$diastolic mmHg"
+            }
+            "heart_rate" -> "${value("bpm")?.toInt() ?: return "Heart rate"} bpm"
+            "weight" -> {
+                val kg = value("weight") ?: return "Weight"
+                val unit = dashboard?.units?.weight ?: "lb"
+                val displayed = if (unit == "lb") kg * 2.2046226218 else kg
+                "${"%.1f".format(Locale.getDefault(), displayed)} $unit"
+            }
+            else -> "Health measurement"
+        }
+    }
+
+    private fun chooseManualHealthCategory(date: LocalDate) {
+        val labels = arrayOf("Blood pressure", "Heart rate", "Weight")
+        val categories = arrayOf("blood_pressure", "heart_rate", "weight")
+        AlertDialog.Builder(this)
+            .setTitle("Add health measurement")
+            .setItems(labels) { _, index -> showManualHealthForm(categories[index], date) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showManualHealthForm(category: String, selectedDate: LocalDate) {
+        var date = selectedDate
+        var time = java.time.LocalTime.now().withSecond(0).withNano(0)
+        val zone = ZoneId.systemDefault()
+        val dateButton = Button(this)
+        val timeButton = Button(this)
+        fun updateDateButton() { dateButton.text = date.format(DateTimeFormatter.ofPattern("EEE, MMM d, yyyy", Locale.getDefault())) }
+        fun updateTimeButton() { timeButton.text = time.format(DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault())) }
+        updateDateButton(); updateTimeButton()
+        dateButton.setOnClickListener {
+            DatePickerDialog(this, { _, year, month, day -> date = LocalDate.of(year, month + 1, day); updateDateButton() }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+        }
+        timeButton.setOnClickListener {
+            TimePickerDialog(this, { _, hour, minute -> time = java.time.LocalTime.of(hour, minute); updateTimeButton() }, time.hour, time.minute, false).show()
+        }
+
+        val weightUnit = dashboard?.units?.weight?.takeIf { it == "kg" || it == "lb" } ?: "lb"
+        val weightInput = EditText(this).apply {
+            hint = "Weight ($weightUnit)"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            isSingleLine = true
+        }
+        val systolicInput = EditText(this).apply { hint = "Systolic (mmHg)"; inputType = InputType.TYPE_CLASS_NUMBER; isSingleLine = true }
+        val diastolicInput = EditText(this).apply { hint = "Diastolic (mmHg)"; inputType = InputType.TYPE_CLASS_NUMBER; isSingleLine = true }
+        val heartRateInput = EditText(this).apply { hint = "Heart rate (bpm)"; inputType = InputType.TYPE_CLASS_NUMBER; isSingleLine = true }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+            addView(body("Date and local time"))
+            addView(horizontal { addView(dateButton, LinearLayout.LayoutParams(0, -2, 1f)); addView(timeButton, LinearLayout.LayoutParams(0, -2, 1f)) })
+            when (category) {
+                "blood_pressure" -> { addView(systolicInput); addView(diastolicInput) }
+                "heart_rate" -> addView(heartRateInput)
+                else -> addView(weightInput)
+            }
+        }
+        val scroll = ScrollView(this).apply { isFillViewport = true; addView(form) }
+        val label = when (category) { "blood_pressure" -> "Blood pressure"; "heart_rate" -> "Heart rate"; else -> "Weight" }
+        val dialog = AlertDialog.Builder(this).setTitle(label).setView(scroll)
+            .setNegativeButton("Cancel", null).setPositiveButton("Save", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val draft = when (category) {
+                    "blood_pressure" -> ManualHealthDraft(category, date, time, systolic = systolicInput.text.toString(), diastolic = diastolicInput.text.toString())
+                    "heart_rate" -> ManualHealthDraft(category, date, time, value = heartRateInput.text.toString())
+                    else -> ManualHealthDraft(category, date, time, value = weightInput.text.toString(), unit = weightUnit)
+                }
+                val request = runCatching { ManualHealthScreenModels.requestJson(draft, zone) }.getOrElse { failure ->
+                    val message = failure.message ?: "Check the measurement and try again."
+                    when (category) {
+                        "blood_pressure" -> (if (systolicInput.text.isNullOrBlank() || systolicInput.text.toString().toIntOrNull() == null) systolicInput else diastolicInput).error = message
+                        "heart_rate" -> heartRateInput.error = message
+                        else -> weightInput.error = message
+                    }
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                saveManualHealthMeasurement(request)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun saveManualHealthMeasurement(requestJson: String) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        lifecycleScope.launch {
+            statusText = "Saving manual health measurement…"
+            refreshCurrentScreen()
+            try {
+                val response = appApi.postJson(site, token, "app/manual-health-measurements", requestJson)
+                if (!ManualHealthScreenModels.responseIsSaved(response)) throw AppApiRequestException()
+                statusText = "Manual health measurement saved."
+                refreshCurrentScreen()
+                manualHealthRange = null
+                manualHealthFetchedAt = 0L
+                val range = CalendarDateRanges.visible(calendarCursor(), calendarMonthMode, configuredWeekStart)
+                loadManualHealthMeasurements(range, force = true)
+            } catch (_: Exception) {
+                statusText = "Could not save the manual health measurement. Check your connection and try again."
+                refreshCurrentScreen()
+            }
+        }
+    }
+
+    private fun loadManualHealthMeasurements(range: CalendarDateRange, force: Boolean = false) {
+        if (!secretStore.hasManualHealthScope() || manualHealthLoading) return
+        if (!force && manualHealthRange == range && System.currentTimeMillis() - manualHealthFetchedAt < 5 * 60 * 1000L) return
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val requestId = ++manualHealthRequestId
+        manualHealthLoading = true
+        manualHealthError = null
+        lifecycleScope.launch {
+            try {
+                val raw = appApi.get(site, token, "app/manual-health-measurements?start=${range.start}&end=${range.endInclusive}")
+                val readings = ManualHealthScreenModels.parseReadings(raw) ?: throw AppApiRequestException()
+                if (requestId != manualHealthRequestId || !isCurrentConnection(site, token)) return@launch
+                manualHealthReadings = readings
+                manualHealthRange = range
+                manualHealthFetchedAt = System.currentTimeMillis()
+            } catch (_: Exception) {
+                if (requestId == manualHealthRequestId && isCurrentConnection(site, token)) {
+                    manualHealthError = "Could not load manual readings. Try again while online."
+                    manualHealthRange = null
+                }
+            } finally {
+                if (requestId == manualHealthRequestId) {
+                    manualHealthLoading = false
+                    if (currentTab == Tab.CALENDAR) renderCalendar()
+                }
+            }
+        }
     }
 
     private fun calendarEntry(icon: Int, heading: String, detail: String): View = card().apply {
@@ -2607,10 +2809,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startAuthorization(incremental: Boolean) {
+    private fun startAuthorization(incremental: Boolean) = startAuthorizationForScope(if (incremental) "health_connect:write" else null)
+
+    private fun startAuthorizationForScope(incrementalScope: String?) {
         val savedSite = secretStore.endpoint()
         if (savedSite == null) {
-            if (incremental) {
+            if (incrementalScope != null) {
                 statusText = "Connect your Swim Log account first."
                 refreshCurrentScreen()
             } else promptForSite()
@@ -2618,15 +2822,19 @@ class MainActivity : ComponentActivity() {
         }
         try {
             val site = savedSite
-            if (incremental && !secretStore.isAppToken()) {
+            if (incrementalScope != null && !secretStore.isAppToken()) {
                 statusText = "Connect your Swim Log account first."
                 refreshCurrentScreen()
                 return
             }
-            val request = AppApiAuthorizationProtocol.createRequest(site, incremental)
-            secretStore.saveAuthorizationAttempt(request.pending.state, request.pending.verifier, incremental)
+            val request = AppApiAuthorizationProtocol.createRequestForScope(site, incrementalScope)
+            secretStore.saveAuthorizationAttemptForScope(request.pending.state, request.pending.verifier, incrementalScope)
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(request.url)))
-            statusText = if (incremental) "Approve Health Connect upload in your browser to keep this account connection." else "Sign in to Swim Log in your browser and authorize the app."
+            statusText = when (incrementalScope) {
+                "health_connect:write" -> "Approve Health Connect upload in your browser to keep this account connection."
+                "health:write" -> "Approve manual health entries in your browser to keep this account connection."
+                else -> "Sign in to Swim Log in your browser and authorize the app."
+            }
             refreshCurrentScreen()
         } catch (_: Exception) {
             secretStore.clearAuthorizationAttempt()
@@ -2672,9 +2880,9 @@ class MainActivity : ComponentActivity() {
             AppAuthorizationCallback.Invalid -> { secretStore.clearAuthorizationAttempt(); statusText = "The sign-in response could not be verified. Start again." }
             AppAuthorizationCallback.Cancelled -> { secretStore.clearAuthorizationAttempt(); statusText = "Swim Log authorization was cancelled." }
             is AppAuthorizationCallback.Code -> {
-                val incremental = secretStore.authorizationIsIncrementalHealthConnect()
+                val incrementalScope = secretStore.authorizationIncrementalScope()
                 val verifier = pending.second
-                val currentToken = if (incremental) secretStore.token() else null
+                val currentToken = if (incrementalScope != null) secretStore.token() else null
                 secretStore.clearAuthorizationAttempt()
                 lifecycleScope.launch {
                     statusText = "Completing secure Swim Log connection…"
@@ -2682,9 +2890,14 @@ class MainActivity : ComponentActivity() {
                     try {
                         val site = secretStore.endpoint() ?: throw AppApiRequestException()
                         val grant = appApi.exchange(site, callback.value, verifier, currentToken)
-                        if (incremental && (grant.token != currentToken || "health_connect:write" !in grant.scopes)) throw AppApiRequestException()
-                        if (!incremental) {
+                        if (incrementalScope != null && (grant.token != currentToken || incrementalScope !in grant.scopes)) throw AppApiRequestException()
+                        if (incrementalScope == null) {
                             clearSyncHealth()
+                            manualHealthReadings = emptyList()
+                            manualHealthRange = null
+                            manualHealthFetchedAt = 0L
+                            manualHealthError = null
+                            manualHealthRequestId++
                             dashboardRequestId++
                             dashboardLoading = false
                             calendarRequestId++
@@ -2726,12 +2939,17 @@ class MainActivity : ComponentActivity() {
                             landActivitiesAvailable = false
                         }
                         secretStore.saveAppToken(grant.token, grant.scopes)
-                        if (incremental) {
+                        if (incrementalScope == "health_connect:write") {
                             clearSyncHealth()
                             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(HC_ENABLED, true).apply()
                             statusText = "Health Connect upload is authorized. Choose Android read permissions next."
                             loadSyncHealth(force = true)
                             requestReadPermissions()
+                        } else if (incrementalScope == "health:write") {
+                            manualHealthReadings = emptyList()
+                            manualHealthRange = null
+                            manualHealthFetchedAt = 0L
+                            statusText = "Manual health entries are authorized."
                         } else {
                             statusText = "Swim Log account connected. Health Connect sync remains off until you enable it."
                         }
@@ -2785,10 +3003,45 @@ class MainActivity : ComponentActivity() {
         requestReadPermissions()
     }
 
+    private fun revokeManualHealthAccess() {
+        AlertDialog.Builder(this)
+            .setTitle("Turn off manual health entries?")
+            .setMessage("The app will no longer be able to save or view manually entered readings. Existing readings remain stored privately in Swim Log.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Turn off") { _, _ ->
+                val token = secretStore.token()
+                val site = secretStore.endpoint()
+                if (token == null || site == null) return@setPositiveButton
+                lifecycleScope.launch {
+                    statusText = "Removing manual health access…"
+                    refreshCurrentScreen()
+                    try {
+                        appApi.revokeManualHealthAccess(site, token)
+                        secretStore.saveAppToken(token, secretStore.appScopes() - "health:write")
+                        manualHealthReadings = emptyList()
+                        manualHealthRange = null
+                        manualHealthFetchedAt = 0L
+                        manualHealthError = null
+                        manualHealthRequestId++
+                        statusText = "Manual health entries are off. Existing readings remain in Swim Log."
+                    } catch (_: Exception) {
+                        statusText = "Could not remove manual health access. Try again while online."
+                    }
+                    refreshCurrentScreen()
+                }
+            }
+            .show()
+    }
+
     private fun disconnectAccount() {
         clearSyncHealth()
         secretStore.clearToken()
         secretStore.clearEndpoint()
+        manualHealthReadings = emptyList()
+        manualHealthRange = null
+        manualHealthFetchedAt = 0L
+        manualHealthError = null
+        manualHealthRequestId++
         cachePartition = null
         dashboardRequestId++
         dashboardLoading = false

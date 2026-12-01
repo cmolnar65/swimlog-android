@@ -38,6 +38,17 @@ class AppApiAuthorizationProtocolTest {
         )
     }
 
+    @Test fun incrementalAuthorizationCanRequestManualHealthWriteAndAcceptItsCallback() {
+        val request = AppApiAuthorizationProtocol.createRequestForScope("https://cmolnar.com", "health:write")
+        assertTrue(request.url.contains("scope=health%3Awrite"))
+        val code = "slapia_${"B".repeat(43)}_m_${"C".repeat(43)}"
+        assertEquals(
+            AppAuthorizationCallback.Code(code),
+            AppApiAuthorizationProtocol.parseCallback("com.cmolnar65.swimlog:/oauth2redirect?code=$code&state=${request.pending.state}", request.pending.state),
+        )
+        assertFalse(runCatching { AppApiAuthorizationProtocol.createRequestForScope("https://cmolnar.com", "health:read") }.isSuccess)
+    }
+
     @Test fun accountTokenMustContainReadAndPreferencesScopes() {
         val token = "slapi_42_${"Z".repeat(43)}"
         val baseGrant = AppApiAuthorizationProtocol.parseTokenResponse(

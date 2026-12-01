@@ -56,7 +56,19 @@ class SecretStore(context: Context) {
         }
         saveEncrypted("authorization_state_iv", "authorization_state", state)
         saveEncrypted("authorization_verifier_iv", "authorization_verifier", verifier)
-        prefs.edit().putBoolean("authorization_incremental_hc", incrementalHealthConnect).apply()
+        prefs.edit().putBoolean("authorization_incremental_hc", incrementalHealthConnect)
+            .putString("authorization_incremental_scope", if (incrementalHealthConnect) "health_connect:write" else null).apply()
+    }
+
+    fun saveAuthorizationAttemptForScope(state: String, verifier: String, incrementalScope: String?) {
+        require(incrementalScope == null || incrementalScope in setOf("health_connect:write", "health:write"))
+        require(state.matches(Regex("^[A-Za-z0-9_-]{43}$")) && verifier.matches(Regex("^[A-Za-z0-9._~-]{43,128}$"))) {
+            "Invalid sign-in state"
+        }
+        saveEncrypted("authorization_state_iv", "authorization_state", state)
+        saveEncrypted("authorization_verifier_iv", "authorization_verifier", verifier)
+        prefs.edit().putBoolean("authorization_incremental_hc", incrementalScope == "health_connect:write")
+            .putString("authorization_incremental_scope", incrementalScope).apply()
     }
 
     fun authorizationAttempt(): Pair<String, String>? {
@@ -68,10 +80,13 @@ class SecretStore(context: Context) {
     fun clearAuthorizationAttempt() {
         prefs.edit().remove("authorization_state_iv").remove("authorization_state")
             .remove("authorization_verifier_iv").remove("authorization_verifier")
-            .remove("authorization_incremental_hc").apply()
+            .remove("authorization_incremental_hc").remove("authorization_incremental_scope").apply()
     }
 
     fun authorizationIsIncrementalHealthConnect(): Boolean = prefs.getBoolean("authorization_incremental_hc", false)
+
+    fun authorizationIncrementalScope(): String? = prefs.getString("authorization_incremental_scope", null)
+        ?: if (authorizationIsIncrementalHealthConnect()) "health_connect:write" else null
 
     fun endpoint(): String? = prefs.getString("endpoint", null)
 
@@ -96,6 +111,8 @@ class SecretStore(context: Context) {
     fun appScopes(): Set<String> = prefs.getString("app_scopes", "").orEmpty().split(' ').filter(String::isNotBlank).toSet()
 
     fun hasHealthConnectScope(): Boolean = isAppToken() && "health_connect:write" in appScopes()
+
+    fun hasManualHealthScope(): Boolean = isAppToken() && "health:write" in appScopes()
 
     fun clearToken() {
         prefs.edit().remove("token_iv").remove("token_ciphertext").remove("app_scopes").remove("cache_partition").apply()
