@@ -184,11 +184,13 @@ internal object GoalScreenLogic {
     fun paceToMillis(input: String): Long {
         val parts = input.trim().split(':')
         require(parts.size in 1..2) { "Enter pace as seconds or M:SS.hh." }
-        val seconds = if (parts.size == 1) parts[0].toDoubleOrNull() else {
-            val minutes = parts[0].toLongOrNull() ?: 0L
-            val remainder = parts[1].toDoubleOrNull() ?: 0.0
+        val seconds: Double = if (parts.size == 1) {
+            parts[0].toDoubleOrNull() ?: throw IllegalArgumentException("Enter a valid target pace.")
+        } else {
+            val minutes = parts[0].toLongOrNull() ?: throw IllegalArgumentException("Enter a valid target pace.")
+            val remainder = parts[1].toDoubleOrNull() ?: throw IllegalArgumentException("Enter a valid target pace.")
             require(remainder >= 0.0 && remainder < 60.0) { "Seconds must be less than 60." }
-            minutes * 60 + remainder
+            (minutes * 60 + remainder).toDouble()
         }
         require(seconds > 0 && seconds.isFinite()) { "Enter a positive target pace." }
         return (seconds * 1000).toLong()

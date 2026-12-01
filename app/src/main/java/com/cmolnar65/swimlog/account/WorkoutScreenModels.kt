@@ -139,8 +139,9 @@ internal object WorkoutDetailParser {
     private fun JsonElement.objectOrNull(): JsonObject? = runCatching { jsonObject }.getOrNull()
     private fun JsonElement.jsonPrimitiveOrNull() = runCatching { jsonPrimitive }.getOrNull()
 
-    private fun parseIntervalTiles(value: JsonElement, key: String, distanceUnit: String, showSecondary: Boolean): List<WorkoutDetailTile> =
-        (runCatching { value.jsonArray }.getOrNull() ?: return emptyList()).mapIndexedNotNull { index, element ->
+    private fun parseIntervalTiles(value: JsonElement, key: String, distanceUnit: String, showSecondary: Boolean): List<WorkoutDetailTile> {
+        val intervals = runCatching { value.jsonArray }.getOrNull() ?: return emptyList()
+        return intervals.mapIndexedNotNull { index, element ->
             val row = element.objectOrNull() ?: return@mapIndexedNotNull null
             val rest = row.string("length_type")?.equals("rest", ignoreCase = true) == true
             val sequence = row.int("sequence_no") ?: index + 1
@@ -170,6 +171,7 @@ internal object WorkoutDetailParser {
                 isRest = rest,
             )
         }
+    }
 
     private fun strokeLabel(stroke: String): String = when (stroke.uppercase()) {
         "FR", "FREESTYLE" -> "Freestyle"

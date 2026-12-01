@@ -81,6 +81,7 @@ import com.cmolnar65.swimlog.upload.WorkoutUploadState
 import com.cmolnar65.swimlog.upload.WorkoutUploadWorker
 import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
@@ -602,8 +603,8 @@ class MainActivity : ComponentActivity() {
         save.setOnClickListener {
             if (!goalCreateLoading) {
                 try {
-                    unitFieldValue(fields)?.let { fields["course_unit"] = inputValue(it) }
-                    strokeFieldValue(fields)?.let { fields["stroke"] = inputValue(it) }
+                    unitFieldValue(fields)?.let { fields["course_unit"]?.setText(it) }
+                    strokeFieldValue(fields)?.let { fields["stroke"]?.setText(it) }
                     val values = fields.mapValues { inputValue(it.value) }.toMutableMap()
                     values["start_date"] = goalDraftStart?.toString().orEmpty()
                     values["end_date"] = goalDraftEnd?.toString().orEmpty()
