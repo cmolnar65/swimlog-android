@@ -41,8 +41,28 @@ internal data class WorkoutPage(
     val total: Int?,
 )
 
-internal data class WorkoutDetailTile(val title: String, val summary: String, val details: List<String>, val isRest: Boolean = false)
-internal data class WorkoutDetailSection(val title: String, val rows: List<String>, val tiles: List<WorkoutDetailTile> = emptyList())
+internal data class WorkoutDetailTile(
+    val title: String,
+    val summary: String,
+    val details: List<String>,
+    val isRest: Boolean = false,
+    val children: List<WorkoutDetailTile> = emptyList(),
+    val graphProgress: Int? = null,
+)
+internal data class WorkoutPerformanceTile(
+    val distanceLabel: String,
+    val stroke: String,
+    val durationLabel: String,
+    val paceLabel: String,
+    val isPersonalBest: Boolean,
+    val relativePace: Int,
+)
+internal data class WorkoutDetailSection(
+    val title: String,
+    val rows: List<String>,
+    val tiles: List<WorkoutDetailTile> = emptyList(),
+    val performances: List<WorkoutPerformanceTile> = emptyList(),
+)
 
 internal object WorkoutScreenLogic {
     val activityTypes = listOf(
@@ -98,14 +118,25 @@ internal object WorkoutDetailParser {
         else appendRows(envelope, summary, skipCollections = true)
         if (summary.isNotEmpty()) sections += WorkoutDetailSection("Workout", summary)
 
+        val intervalTiles = mergeIntervalTiles(
+            envelope["laps"], envelope["lengths"], distanceUnit, showSecondary,
+        )
+        val performanceTiles = parsePerformanceTiles(envelope["performances"], distanceUnit, showSecondary)
+        if (intervalTiles.isNotEmpty() || performanceTiles.isNotEmpty()) {
+            sections += WorkoutDetailSection(
+                title = "Performance",
+                rows = emptyList(),
+                tiles = intervalTiles,
+                performances = performanceTiles,
+            )
+        }
+
         envelope.forEach { (key, value) ->
+            if (key in setOf("performances", "laps", "lengths")) return@forEach
             if (value is JsonArray || key in setOf("analytics", "heart_rate_zones")) {
                 val rows = mutableListOf<String>()
-                val tiles = if (key == "lengths" || key == "laps") parseIntervalTiles(value, key, distanceUnit, showSecondary) else emptyList()
-                if (tiles.isEmpty()) appendRows(value, rows)
-                if (rows.isNotEmpty() || tiles.isNotEmpty()) sections += WorkoutDetailSection(
-                    if (key == "lengths") "Lengths, sets & rest" else if (key == "laps") "Intervals" else label(key), rows, tiles,
-                )
+                appendRows(value, rows)
+                if (rows.isNotEmpty()) sections += WorkoutDetailSection(label(key), rows)
             }
         }
         if (sections.isEmpty()) {
@@ -139,36 +170,147 @@ internal object WorkoutDetailParser {
     private fun JsonElement.objectOrNull(): JsonObject? = runCatching { jsonObject }.getOrNull()
     private fun JsonElement.jsonPrimitiveOrNull() = runCatching { jsonPrimitive }.getOrNull()
 
-    private fun parseIntervalTiles(value: JsonElement, key: String, distanceUnit: String, showSecondary: Boolean): List<WorkoutDetailTile> {
-        val intervals = runCatching { value.jsonArray }.getOrNull() ?: return emptyList()
+    private data class ParsedInterval(
+        val tile: WorkoutDetailTile,
+        val startOffsetMs: Long?,
+        val distanceMeters: Double?,
+    )
+
+    private fun parseIntervalRecords(
+        value: JsonElement?,
+        key: String,
+        distanceUnit: String,
+        showSecondary: Boolean,
+    ): List<ParsedInterval> {
+        val intervals = runCatching { value?.jsonArray }.getOrNull() ?: return emptyList()
         return intervals.mapIndexedNotNull { index, element ->
             val row = element.objectOrNull() ?: return@mapIndexedNotNull null
             val rest = row.string("length_type")?.equals("rest", ignoreCase = true) == true
             val sequence = row.int("sequence_no") ?: index + 1
-            val distance = row.number("distance_m")
+            val distance = row.number("distance_m")?.takeIf { it.isFinite() && it > 0 }
             val elapsed = row.number("elapsed_time_ms")?.toLong() ?: row.number("time_ms")?.toLong()
             val stroke = row.string("stroke")?.takeIf { it.isNotBlank() && !it.equals("UNKNOWN", true) }
             val summary = buildList {
+                if (rest) add("Rest")
                 distance?.let { add(UnitFormatter.swim(it, distanceUnit, showSecondary)) }
                 stroke?.let { add(strokeLabel(it)) }
                 elapsed?.let { add(formatTime(it)) }
-                if (isEmpty()) add(if (rest) "Rest" else "Details available")
+                if (isEmpty()) add("Details available")
             }.joinToString(" · ")
             val details = buildList {
                 row.number("stroke_count")?.toInt()?.let { add("Stroke count: $it") }
+                row.number("swolf_score")?.toInt()?.let { add("SWOLF: $it") }
                 row.string("length_type")?.takeIf(String::isNotBlank)?.let { add("Type: ${label(it)}") }
                 row.string("start_time")?.takeIf(String::isNotBlank)?.let { add("Start: $it") }
                 row.number("moving_time_ms")?.toLong()?.let { add("Moving time: ${formatTime(it)}") }
             }
-            WorkoutDetailTile(
-                title = when {
-                    rest -> "Rest $sequence"
-                    key == "laps" -> "Interval $sequence"
-                    else -> "Length $sequence"
-                },
-                summary = summary,
-                details = details,
-                isRest = rest,
+            ParsedInterval(
+                tile = WorkoutDetailTile(
+                    title = when {
+                        rest -> "Rest"
+                        key == "laps" -> "Interval $sequence"
+                        else -> "Length $sequence"
+                    },
+                    summary = summary,
+                    details = details,
+                    isRest = rest,
+                ),
+                startOffsetMs = row.number("start_offset_ms")?.toLong()?.takeIf { it >= 0 },
+                distanceMeters = distance,
+            )
+        }
+    }
+
+    private fun mergeIntervalTiles(
+        lapsValue: JsonElement?,
+        lengthsValue: JsonElement?,
+        distanceUnit: String,
+        showSecondary: Boolean,
+    ): List<WorkoutDetailTile> {
+        val laps = parseIntervalRecords(lapsValue, "laps", distanceUnit, showSecondary)
+        val lengths = parseIntervalRecords(lengthsValue, "lengths", distanceUnit, showSecondary)
+        if (laps.isEmpty()) return withDistanceBars(lengths)
+
+        val groupedLengths = MutableList(laps.size) { mutableListOf<ParsedInterval>() }
+        val ungrouped = mutableListOf<ParsedInterval>()
+        lengths.forEach { length ->
+            val offset = length.startOffsetMs
+            val parent = if (offset == null) null else laps.indices.lastOrNull { index ->
+                laps[index].startOffsetMs?.let { offset >= it } == true
+            }
+            if (parent == null) ungrouped += length else groupedLengths[parent] += length
+        }
+        val intervalGroups = laps.mapIndexed { index, lap ->
+            val children = withDistanceBars(groupedLengths[index])
+            val groupedDistance = children.mapNotNull { it.distanceMeters }.sum().takeIf { it > 0 }
+            val graphDistance = groupedDistance ?: lap.distanceMeters
+            val existingLabels = lap.tile.summary.split(" · ").filterNot { part ->
+                part == "Details available" || lap.distanceMeters?.let {
+                    part == UnitFormatter.swim(it, distanceUnit, showSecondary)
+                } == true
+            }
+            lap.tile.copy(
+                summary = (listOfNotNull(graphDistance?.let { UnitFormatter.swim(it, distanceUnit, showSecondary) }) +
+                    existingLabels).distinct().joinToString(" · ").ifBlank { lap.tile.summary },
+                children = children.map { it.tile },
+                graphProgress = null,
+            ) to graphDistance
+        }
+        val topRecords = intervalGroups.map { (tile, distance) -> ParsedInterval(tile, null, distance) }
+        return withDistanceBars(topRecords) + withDistanceBars(ungrouped)
+    }
+
+    private fun withDistanceBars(records: List<ParsedInterval>): List<WorkoutDetailTile> {
+        val maximum = records.mapNotNull { it.distanceMeters }.maxOrNull()
+        return records.map { record ->
+            val progress = record.distanceMeters?.let { distance ->
+                if (maximum != null && maximum > 0) (distance / maximum * 100).toInt().coerceIn(1, 100) else null
+            }
+            record.tile.copy(graphProgress = progress)
+        }
+    }
+
+    private fun parsePerformanceTiles(
+        value: JsonElement?,
+        distanceUnit: String,
+        showSecondary: Boolean,
+    ): List<WorkoutPerformanceTile> {
+        val rows = runCatching { value?.jsonArray }.getOrNull() ?: return emptyList()
+        data class RawPerformance(
+            val distanceLabel: String,
+            val stroke: String,
+            val durationMs: Long,
+            val paceMsPerUnit: Double,
+            val isPersonalBest: Boolean,
+        )
+        val raw = rows.mapNotNull { element ->
+            val row = element.objectOrNull() ?: return@mapNotNull null
+            val distanceValue = row.number("distance_value")?.takeIf { it.isFinite() && it > 0 } ?: return@mapNotNull null
+            val duration = row.number("duration_ms")?.toLong()?.takeIf { it > 0 } ?: return@mapNotNull null
+            val courseUnit = row.string("course_unit")?.lowercase().orEmpty()
+            val meters = distanceValue * if (courseUnit.startsWith("yd") || courseUnit.startsWith("yard")) 0.9144 else 1.0
+            if (meters <= 0) return@mapNotNull null
+            val targetMeters = if (distanceUnit.equals("yd", true)) 91.44 else 100.0
+            val pace = duration * targetMeters / meters
+            val stroke = row.string("stroke")?.takeIf { it.isNotBlank() && !it.equals("UNKNOWN", true) }
+                ?.let(::strokeLabel).orEmpty()
+            RawPerformance(
+                distanceLabel = UnitFormatter.swim(meters, distanceUnit, showSecondary),
+                stroke = stroke,
+                durationMs = duration,
+                paceMsPerUnit = pace,
+                isPersonalBest = (row["is_personal_best"]?.jsonPrimitiveOrNull()?.contentOrNull ?: "").equals("true", ignoreCase = true),
+            )
+        }
+        val fastestPace = raw.map { it.paceMsPerUnit }.minOrNull() ?: return emptyList()
+        return raw.map { performance ->
+            WorkoutPerformanceTile(
+                distanceLabel = performance.distanceLabel,
+                stroke = performance.stroke,
+                durationLabel = formatTime(performance.durationMs),
+                paceLabel = "${formatTime(performance.paceMsPerUnit.toLong())} / 100 ${if (distanceUnit.equals("yd", true)) "yd" else "m"}",
+                isPersonalBest = performance.isPersonalBest,
+                relativePace = (fastestPace / performance.paceMsPerUnit * 100).toInt().coerceIn(1, 100),
             )
         }
     }

@@ -1398,10 +1398,90 @@ class MainActivity : ComponentActivity() {
                 page.addView(card().apply {
                     addView(sectionLabel(section.title.uppercase(Locale.getDefault())))
                     section.rows.forEach { addView(body(it)) }
-                    section.tiles.forEach { tile -> addView(workoutDetailTile(tile), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(5) }) }
+                    section.performances.forEach { tile ->
+                        addView(workoutPerformanceTile(tile), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+                    }
+                    section.tiles.forEach { tile ->
+                        addView(workoutDetailTile(tile), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+                    }
                 }, cardParams())
             }
         }
+    }
+
+    private fun workoutPerformanceTile(tile: com.cmolnar65.swimlog.account.WorkoutPerformanceTile): View {
+        val accent = when (tile.stroke.uppercase(Locale.getDefault())) {
+            "FREESTYLE" -> 0xFF7A57C5.toInt()
+            "MIXED" -> 0xFF3D8A58.toInt()
+            "BREASTSTROKE" -> 0xFFC84545.toInt()
+            "BUTTERFLY" -> 0xFF3975B8.toInt()
+            "BACKSTROKE" -> 0xFFE58A32.toInt()
+            else -> NAVY
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = GradientDrawable().apply {
+                setColor(WHITE)
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), BORDER)
+            }
+        }
+        card.addView(View(this).apply { setBackgroundColor(accent) }, LinearLayout.LayoutParams(dp(4), -1))
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, 0, 0)
+        }
+        val labels = horizontal {
+            addView(TextView(this@MainActivity).apply {
+                text = listOf(tile.distanceLabel, tile.stroke).filter(String::isNotBlank).joinToString(" · ")
+                textSize = 13f
+                setTextColor(MUTED)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            if (tile.isPersonalBest) addView(TextView(this@MainActivity).apply {
+                text = "PERSONAL BEST"
+                textSize = 10f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(accent)
+                contentDescription = "Personal best"
+            })
+        }
+        content.addView(labels)
+        content.addView(TextView(this).apply {
+            text = tile.durationLabel
+            textSize = 23f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(NAVY)
+            setPadding(0, dp(2), 0, dp(1))
+        })
+        content.addView(TextView(this).apply {
+            text = "Pace ${tile.paceLabel}"
+            textSize = 12f
+            setTextColor(TEXT)
+        })
+        content.addView(horizontal {
+            addView(TextView(this@MainActivity).apply {
+                text = "RELATIVE PACE"
+                textSize = 9f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(MUTED)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(TextView(this@MainActivity).apply {
+                text = "FASTER →"
+                textSize = 9f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(accent)
+            })
+        })
+        content.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = tile.relativePace
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0xFFE6EAF0.toInt())
+            contentDescription = "Relative pace; longer bars indicate faster pace among listed performances."
+        }, LinearLayout.LayoutParams(-1, dp(8)).apply { topMargin = dp(5) })
+        card.addView(content, LinearLayout.LayoutParams(0, -2, 1f))
+        return card
     }
 
     private fun workoutDetailTile(tile: com.cmolnar65.swimlog.account.WorkoutDetailTile): View {
@@ -1413,23 +1493,56 @@ class MainActivity : ComponentActivity() {
                 cornerRadius = dp(12).toFloat()
                 setStroke(dp(1), BORDER)
             }
-            isClickable = true
-            isFocusable = true
+            isClickable = tile.children.isNotEmpty() || tile.details.isNotEmpty()
+            isFocusable = isClickable
         }
-        val detailRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val detailRows = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(6), 0, 0)
+        }
+        val expandIndicator = TextView(this).apply {
+            text = if (tile.children.isNotEmpty() || tile.details.isNotEmpty()) "⌄" else ""
+            textSize = 18f
+            setTextColor(MUTED)
+        }
         tileCard.addView(horizontal {
             addView(TextView(this@MainActivity).apply {
                 text = tile.title
                 textSize = 14f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(if (tile.isRest) MUTED else NAVY)
+                contentDescription = tile.title
             }, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(TextView(this@MainActivity).apply { text = tile.summary; textSize = 13f; setTextColor(TEXT); gravity = Gravity.END })
+            addView(TextView(this@MainActivity).apply {
+                text = tile.summary
+                textSize = 13f
+                setTextColor(TEXT)
+                gravity = Gravity.END
+            })
+            addView(expandIndicator, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(5) })
         })
+        tile.graphProgress?.let { value ->
+            tileCard.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = value
+                progressTintList = android.content.res.ColorStateList.valueOf(if (tile.isRest) MUTED else NAVY)
+                progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0xFFE6EAF0.toInt())
+                contentDescription = "Interval distance relative to the longest interval in this workout."
+            }, LinearLayout.LayoutParams(-1, dp(7)).apply { topMargin = dp(4) })
+        }
         tile.details.forEach { detailRows.addView(body(it)) }
-        if (tile.details.isNotEmpty()) tileCard.addView(detailRows)
-        tileCard.setOnClickListener {
-            if (tile.details.isNotEmpty()) detailRows.visibility = if (detailRows.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        tile.children.forEach { child ->
+            detailRows.addView(workoutDetailTile(child), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(5) })
+        }
+        if (tile.details.isNotEmpty() || tile.children.isNotEmpty()) {
+            tileCard.addView(detailRows)
+            tileCard.setOnClickListener {
+                val expanded = detailRows.visibility != View.VISIBLE
+                detailRows.visibility = if (expanded) View.VISIBLE else View.GONE
+                expandIndicator.text = if (expanded) "⌃" else "⌄"
+                tileCard.announceForAccessibility(if (expanded) "${tile.title} expanded" else "${tile.title} collapsed")
+            }
         }
         return tileCard
     }
