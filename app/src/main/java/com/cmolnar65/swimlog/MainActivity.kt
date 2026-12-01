@@ -80,6 +80,7 @@ import com.cmolnar65.swimlog.upload.WorkoutUploadQueue
 import com.cmolnar65.swimlog.upload.WorkoutUploadState
 import com.cmolnar65.swimlog.upload.WorkoutUploadWorker
 import java.time.DayOfWeek
+import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.ZoneId
@@ -138,6 +139,11 @@ class MainActivity : ComponentActivity() {
     private var workoutDetailError: String? = null
     private var workoutDetailRequestId = 0
     private var workoutReturnTab = Tab.WORKOUTS
+    private var syncHealth: SyncHealthReport? = null
+    private var syncHealthLoading = false
+    private var syncHealthError: String? = null
+    private var syncHealthFetchedAt = 0L
+    private var syncHealthRequestId = 0
     private var goals: List<SwimGoal>? = null
     private var goalsLoading = false
     private var goalsError: String? = null
@@ -396,11 +402,83 @@ class MainActivity : ComponentActivity() {
         if (healthConnectEnabled()) hc.addView(actionButton("Sync now") { syncNow() })
         page.addView(hc, cardParams())
 
+        if (secretStore.isAppToken()) {
+            loadSyncHealth()
+            page.addView(serverSyncHealthCard(), cardParams())
+        }
+
         val privacy = card()
         privacy.addView(sectionLabel("PRIVACY"))
         privacy.addView(body("Health Connect access is read only. You choose which workout and measurement types Android permits. Records are sent over HTTPS to your connected Swim Log account and are stored privately. You can turn off Health Connect sync here; Health Connect permissions can also be changed in Android Settings."))
         page.addView(privacy, cardParams())
         addStatus()
+    }
+
+    private fun serverSyncHealthCard(): View = card().apply {
+        addView(sectionLabel("SERVER SYNC HEALTH"))
+        addView(body("Status reported by your Swim Log server. A successful Health Connect batch means the server processed that upload; it does not prove every source record was available."))
+
+        val report = syncHealth
+        when {
+            report == null && syncHealthLoading -> addView(body("Loading server sync health…"))
+            report == null && syncHealthError != null -> addView(body(syncHealthError.orEmpty()))
+            report == null -> addView(body("Server sync status will load when account data is ready."))
+            report.providers.isEmpty() -> addView(body("The server has no provider status to report yet."))
+            else -> {
+                report.providers.sortedBy { if (it.name.equals("Health Connect", ignoreCase = true)) 0 else 1 }
+                    .forEachIndexed { index, provider ->
+                        if (index > 0) addView(separator())
+                        addView(title(provider.name))
+                        addView(body(provider.status.label))
+                        val timestamps = buildList {
+                            provider.lastAttemptSeconds?.let { add("Last attempt: ${syncHealthTime(it)}") }
+                            provider.lastSuccessSeconds?.let { add("Last successful sync: ${syncHealthTime(it)}") }
+                            provider.lastCompletedScanSeconds?.let { add("Last completed scan: ${syncHealthTime(it)}") }
+                            provider.lastPartialScanSeconds?.let { add("Last partial scan: ${syncHealthTime(it)}") }
+                            provider.nextScheduledSeconds?.let { add("Next scheduled: ${syncHealthTime(it)}") }
+                        }
+                        timestamps.forEach { addView(body(it)) }
+                        if (provider.counts.isNotEmpty()) {
+                            addView(body(provider.counts.entries.joinToString(" · ") { (key, value) ->
+                                "${syncHealthCountLabel(key)}: $value"
+                            }))
+                        }
+                    }
+                syncHealthError?.let { addView(body("Refresh failed. Showing the last server status. $it")) }
+                if (syncHealthFetchedAt > 0) addView(body("Updated ${syncHealthTime(syncHealthFetchedAt / 1000)}"))
+            }
+        }
+        addView(outlinedButton(if (syncHealthLoading) "Refreshing server status…" else "Refresh server status") {
+            loadSyncHealth(force = true)
+        }.apply {
+            isEnabled = secretStore.isAppToken() && !syncHealthLoading
+        })
+    }
+
+    private fun syncHealthTime(epochSeconds: Long): String = runCatching {
+        Instant.ofEpochSecond(epochSeconds)
+            .atZone(ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("MMM d, yyyy h:mm a", Locale.getDefault()))
+    }.getOrDefault("Unknown time")
+
+    private fun syncHealthCountLabel(key: String): String = when (key) {
+        "workouts" -> "Workouts"
+        "measurements" -> "Measurements"
+        "added" -> "Added"
+        "updated" -> "Updated"
+        "skipped" -> "Skipped"
+        "already" -> "Already present"
+        "imported" -> "Imported"
+        "duplicates" -> "Duplicates"
+        "possible_duplicates" -> "Possible duplicates"
+        "retry" -> "Retry"
+        "rejected" -> "Rejected"
+        "conflicts" -> "Conflicts"
+        "failed" -> "Failed"
+        "invalid" -> "Invalid"
+        "pending" -> "Pending"
+        "open_water_review" -> "Open-water review"
+        else -> key.replace('_', ' ').replaceFirstChar(Char::uppercase)
     }
 
     private fun dashboardGoalsCard(units: DisplayUnits): View {
@@ -2292,6 +2370,7 @@ class MainActivity : ComponentActivity() {
         }
         if (currentTab == Tab.WORKOUTS && dashboard != null) loadWorkoutPage(1)
         if (currentTab == Tab.GOALS) loadGoals(force = true)
+        if (currentTab == Tab.SETTINGS) loadSyncHealth()
     }
 
     private fun refreshVisibleData() {
@@ -2307,6 +2386,7 @@ class MainActivity : ComponentActivity() {
         }
         if (currentTab == Tab.WORKOUTS && dashboard != null) loadWorkoutPage(1, force = true)
         if (currentTab == Tab.GOALS) loadGoals(force = true)
+        if (currentTab == Tab.SETTINGS) loadSyncHealth(force = true)
         loadDashboard(force = true)
         renderCurrentTab()
         updateRefreshIndicator()
@@ -2319,6 +2399,57 @@ class MainActivity : ComponentActivity() {
         "monday" -> DayOfWeek.MONDAY
         "saturday" -> DayOfWeek.SATURDAY
         else -> DayOfWeek.SUNDAY
+    }
+
+    private fun clearSyncHealth() {
+        syncHealthRequestId++
+        syncHealth = null
+        syncHealthLoading = false
+        syncHealthError = null
+        syncHealthFetchedAt = 0L
+    }
+
+    private fun loadSyncHealth(force: Boolean = false) {
+        if (!cachePrimed || !secretStore.isAppToken()) return
+        if (syncHealthLoading) {
+            if (!force) return
+            syncHealthRequestId++
+            syncHealthLoading = false
+        }
+        if (!force && (syncHealthError != null ||
+                (syncHealthFetchedAt > 0 && CachePolicy.isFresh(syncHealthFetchedAt, System.currentTimeMillis())))
+        ) return
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val requestId = ++syncHealthRequestId
+        syncHealthLoading = true
+        syncHealthError = null
+        lifecycleScope.launch {
+            try {
+                val report = SyncHealthParser.parse(appApi.get(site, token, "sync/health"))
+                    ?: throw IllegalStateException("Invalid sync health response")
+                if (requestId != syncHealthRequestId || !isCurrentConnection(site, token)) return@launch
+                syncHealth = report
+                syncHealthFetchedAt = System.currentTimeMillis()
+            } catch (failure: AppApiRequestException) {
+                if (requestId == syncHealthRequestId && isCurrentConnection(site, token)) {
+                    syncHealthError = if (failure.status == 401 || failure.status == 403) {
+                        "Server sync health is not available for this account connection."
+                    } else {
+                        "Could not load server sync health. Try again."
+                    }
+                }
+            } catch (_: Exception) {
+                if (requestId == syncHealthRequestId && isCurrentConnection(site, token)) {
+                    syncHealthError = "Could not load server sync health. Check your connection and try again."
+                }
+            } finally {
+                if (requestId == syncHealthRequestId) {
+                    syncHealthLoading = false
+                    if (currentTab == Tab.SETTINGS) renderSettings()
+                }
+            }
+        }
     }
 
     private fun loadCalendar(range: CalendarDateRange, force: Boolean = false) {
@@ -2553,6 +2684,7 @@ class MainActivity : ComponentActivity() {
                         val grant = appApi.exchange(site, callback.value, verifier, currentToken)
                         if (incremental && (grant.token != currentToken || "health_connect:write" !in grant.scopes)) throw AppApiRequestException()
                         if (!incremental) {
+                            clearSyncHealth()
                             dashboardRequestId++
                             dashboardLoading = false
                             calendarRequestId++
@@ -2595,8 +2727,10 @@ class MainActivity : ComponentActivity() {
                         }
                         secretStore.saveAppToken(grant.token, grant.scopes)
                         if (incremental) {
+                            clearSyncHealth()
                             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(HC_ENABLED, true).apply()
                             statusText = "Health Connect upload is authorized. Choose Android read permissions next."
+                            loadSyncHealth(force = true)
                             requestReadPermissions()
                         } else {
                             statusText = "Swim Log account connected. Health Connect sync remains off until you enable it."
@@ -2621,6 +2755,8 @@ class MainActivity : ComponentActivity() {
     private fun setHealthConnectEnabled(enabled: Boolean) {
         if (!enabled) {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(HC_ENABLED, false).putBoolean(HC_BACKGROUND, false).apply()
+            syncHealthFetchedAt = 0L
+            syncHealthError = null
             SyncWorker.cancel(this)
             val token = secretStore.token()
             val site = secretStore.endpoint()
@@ -2632,8 +2768,15 @@ class MainActivity : ComponentActivity() {
                 } catch (_: Exception) {
                     statusText = "Health Connect sync is paused on this device, but the server permission could not be removed. Try again while online."
                 }
+                syncHealthFetchedAt = 0L
+                loadSyncHealth(force = true)
                 refreshCurrentScreen()
-            } else { statusText = "Health Connect sync is off."; refreshCurrentScreen() }
+            } else {
+                statusText = "Health Connect sync is off."
+                syncHealthFetchedAt = 0L
+                loadSyncHealth(force = true)
+                refreshCurrentScreen()
+            }
             return
         }
         if (!secretStore.isAppToken()) { startAuthorization(incremental = false); return }
@@ -2643,6 +2786,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun disconnectAccount() {
+        clearSyncHealth()
         secretStore.clearToken()
         secretStore.clearEndpoint()
         cachePartition = null
@@ -2790,6 +2934,7 @@ class MainActivity : ComponentActivity() {
             SyncEngine.persistSummary(this@MainActivity, statusText)
         } finally {
             routeOverrides = mutableMapOf()
+            if (secretStore.isAppToken()) loadSyncHealth(force = true)
             refreshCurrentScreen()
         }
     }
