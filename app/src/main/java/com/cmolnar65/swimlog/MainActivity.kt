@@ -198,6 +198,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @Deprecated("Deprecated in Android API; kept here to return from workout detail to the list")
+    override fun onBackPressed() {
+        if (currentTab == Tab.WORKOUTS && selectedWorkout != null) {
+            workoutDetailRequestId++
+            selectedWorkout = null
+            workoutDetailSections = null
+            workoutDetailError = null
+            workoutDetailLoading = false
+            renderWorkouts()
+        } else {
+            super.onBackPressed()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -591,7 +605,8 @@ class MainActivity : ComponentActivity() {
                             addView(sectionLabel("WORKOUT HISTORY"))
                             addView(body(span))
                         }, LinearLayout.LayoutParams(0, -2, 1f))
-                        addView(outlinedButton("Filters${filters.activeCount().takeIf { it > 0 }?.let { " · $it" }.orEmpty()}") { showWorkoutFilters(filters, info.units) })
+                        val activeFilters = filters.activeCount(LocalDate.now(info.zone))
+                        addView(outlinedButton("Filters${activeFilters.takeIf { it > 0 }?.let { " · $it" }.orEmpty()}") { showWorkoutFilters(filters, info.units) })
                     })
                 }, cardParams())
                 if (workoutListError != null && !workoutListLoaded) {
@@ -674,7 +689,7 @@ class MainActivity : ComponentActivity() {
 
     private fun showWorkoutFilters(current: WorkoutFilters, units: DisplayUnits) {
         val types = listOf(null) + WorkoutScreenLogic.activityTypes.filter { landActivitiesAvailable || it in setOf("pool", "open_water") }
-        val typeNames = listOf("All workout types") + types.drop(1).map(::activityLabel)
+        val typeNames = listOf("All workout types") + types.drop(1).map { activityLabel(it.orEmpty()) }
         val typePicker = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, typeNames)
             setSelection(types.indexOf(current.workoutType).coerceAtLeast(0))

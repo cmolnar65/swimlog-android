@@ -152,7 +152,7 @@ class DashboardModelsTest {
         val filters = WorkoutFilters.default(today)
         assertEquals(LocalDate.parse("2026-11-01"), filters.startDate)
         assertEquals(today, filters.endDate)
-        assertEquals(0, filters.activeCount())
+        assertEquals(0, filters.activeCount(today))
         assertEquals(914.4, UnitFormatter.distanceToMeters(1000.0, "yd"), 0.001)
         assertEquals(1000.0, UnitFormatter.distanceFromMeters(914.4, "yd"), 0.001)
     }

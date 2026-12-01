@@ -20,10 +20,10 @@ internal data class WorkoutFilters(
     val minimumDistanceMeters: Double? = null,
     val maximumDistanceMeters: Double? = null,
 ) {
-    fun activeCount(): Int = (if (workoutType != null) 1 else 0) +
+    fun activeCount(today: LocalDate): Int = (if (workoutType != null) 1 else 0) +
         (if (locationQuery.isNotBlank()) 1 else 0) +
         (if (minimumDistanceMeters != null || maximumDistanceMeters != null) 1 else 0) +
-        (if (startDate != default(endDate).startDate) 1 else 0)
+        (if (startDate != default(today).startDate || endDate != today) 1 else 0)
 
     companion object {
         fun default(today: LocalDate) = WorkoutFilters(
