@@ -56,7 +56,7 @@ class WorkoutUploadWorker(context: Context, params: WorkerParameters) : Coroutin
                         return Result.retry()
                     }
                     val message = when (request.status) {
-                        401, 403 -> "Reconnect or authorize workout uploads in Swim Log Settings, then retry."
+                        401, 403 -> "Check Swim Log REST API access and workout upload permission in Settings, then retry."
                         413 -> "This file is larger than the server's upload limit."
                         else -> "Swim Log could not import this file. Check its format, then retry or remove it."
                     }

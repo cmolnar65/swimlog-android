@@ -170,6 +170,10 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshStaleScreenData()
+        if (currentTab == Tab.UPLOAD) {
+            uploadQueueLoaded = false
+            loadWorkoutUploadQueue()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
