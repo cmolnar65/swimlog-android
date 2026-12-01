@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 38805)
-Total output lines: 2899
-
 package com.cmolnar65.swimlog
 
 import android.content.Intent
@@ -942,7 +939,1020 @@ class MainActivity : ComponentActivity() {
                 val locationName = name.text?.toString()?.trim().orEmpty()
                 val poolLength = length.text?.toString()?.trim().orEmpty()
                 if (locationName.isBlank()) {
-        …13805 tokens truncated…ntentDescription = "$endLabel swim total; tap to switch period"
+                    name.error = "Enter a location name."
+                    return@setOnClickListener
+                }
+                if (poolLength.isNotBlank() && (poolLength.toDoubleOrNull() == null || poolLength.toDouble() <= 0)) {
+                    length.error = "Enter a pool length greater than zero."
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                createLocation(locationName, poolLength.takeIf(String::isNotBlank), if (unit.selectedItemPosition == 1) "yd" else "m")
+            }
+        }
+        dialog.show()
+    }
+
+    private fun createLocation(name: String, poolLength: String?, poolUnit: String) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val payload = LocationResponseParser.createPayload(name, poolLength, poolUnit)
+        statusText = "Saving location…"
+        lifecycleScope.launch {
+            try {
+                val response = appApi.postJson(site, token, "locations", payload)
+                val created = LocationResponseParser.parseCreated(response)
+                selectedUploadLocationId = created?.id
+                selectedUploadLocationName = created?.name ?: name
+                statusText = "Location saved."
+                loadUploadLocations(force = true, selectName = created?.name ?: name)
+            } catch (failure: AppApiRequestException) {
+                statusText = if (failure.status == 403) "Location creation access is not enabled for this account." else if (failure.status == 400) "Swim Log could not save this location. Check the name and pool length." else "The location could not be saved. Try again."
+                refreshCurrentScreen()
+            } catch (_: Exception) {
+                statusText = "Connection lost while saving; refreshing locations to check whether it was added."
+                loadUploadLocations(force = true, selectName = name)
+                refreshCurrentScreen()
+            }
+        }
+    }
+
+    private fun loadWorkoutUploadQueue() {
+        if (uploadQueueLoadInProgress || uploadQueueLoaded) return
+        uploadQueueLoadInProgress = true
+        val requestId = ++uploadQueueRequestId
+        lifecycleScope.launch {
+            val entries = runCatching { workoutUploadQueue.entries() }.getOrDefault(emptyList())
+            if (requestId == uploadQueueRequestId) {
+                queuedWorkoutFiles = entries
+                uploadQueueLoaded = true
+            }
+            uploadQueueLoadInProgress = false
+            if (currentTab == Tab.UPLOAD) showScreen(Tab.UPLOAD)
+        }
+    }
+
+    private suspend fun refreshWorkoutUploadQueue() {
+        val requestId = ++uploadQueueRequestId
+        queuedWorkoutFiles = runCatching { workoutUploadQueue.entries() }.getOrDefault(emptyList())
+        if (requestId == uploadQueueRequestId) uploadQueueLoaded = true
+    }
+
+    private fun retryWorkoutUpload(id: String) {
+        lifecycleScope.launch {
+            workoutUploadQueue.retry(id)
+            WorkoutUploadWorker.enqueue(applicationContext)
+            statusText = "Workout upload queued for retry."
+            refreshWorkoutUploadQueue()
+            showScreen(Tab.UPLOAD)
+        }
+    }
+
+    private fun removeWorkoutUpload(id: String) {
+        lifecycleScope.launch {
+            workoutUploadQueue.remove(id)
+            statusText = "Workout file removed from the upload queue."
+            refreshWorkoutUploadQueue()
+            showScreen(Tab.UPLOAD)
+        }
+    }
+
+    private fun uploadStateLabel(item: QueuedWorkoutFile): String = when (item.state) {
+        WorkoutUploadState.QUEUED -> "Waiting for network"
+        WorkoutUploadState.UPLOADING -> "Uploading"
+        WorkoutUploadState.FAILED -> "Needs attention"
+        WorkoutUploadState.IMPORTED -> "Imported"
+        WorkoutUploadState.DUPLICATE -> "Already imported"
+        WorkoutUploadState.REVIEW_REQUIRED -> "Waiting for review"
+    }
+
+    private fun formatFileSize(size: Long): String = if (size < 1024L * 1024L) {
+        "${(size / 1024.0).coerceAtLeast(1.0).toInt()} KB"
+    } else "${"%.1f".format(Locale.getDefault(), size / (1024.0 * 1024.0))} MB"
+
+    private fun isNetworkConnected(): Boolean {
+        val manager = getSystemService(android.net.ConnectivityManager::class.java)
+        return manager.activeNetwork?.let { network ->
+            manager.getNetworkCapabilities(network)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        } == true
+    }
+
+    private fun renderCalendar() {
+        page.removeAllViews()
+        page.addView(header("Calendar"))
+        addFreshnessRow()
+        if (!secretStore.isAppToken()) {
+            val connect = card()
+            connect.addView(title("Connect your Swim Log account"))
+            connect.addView(body("Connect to see your private workouts, events, and planned sessions."))
+            connect.addView(actionButton("Connect Swim Log") { startAuthorization(incremental = false) })
+            page.addView(connect, cardParams())
+            addStatus()
+            return
+        }
+
+        val info = dashboard
+        if (info == null) {
+            val loading = card()
+            loading.addView(title(if (dashboardLoading || statusText.isBlank()) "Loading your account…" else "Calendar is waiting for account data"))
+            if (!dashboardLoading && statusText.isNotBlank()) loading.addView(actionButton("Retry loading account") { statusText = ""; loadDashboard(force = true) })
+            page.addView(loading, cardParams())
+            if (!dashboardLoading && statusText.isBlank()) loadDashboard()
+            addStatus()
+            return
+        }
+
+        val date = calendarCursor()
+        val range = CalendarDateRanges.visible(date, calendarMonthMode, configuredWeekStart)
+        page.addView(calendarControls(range), cardParams())
+        val visibleData = calendarData?.takeIf { calendarDataRange == range }
+        if (visibleData == null) {
+            val loading = card()
+            when {
+                calendarLoadingRange == range -> loading.addView(title("Loading calendar…"))
+                calendarError != null -> {
+                    loading.addView(title("Could not load calendar"))
+                    loading.addView(body(calendarError.orEmpty()))
+                    loading.addView(actionButton("Retry calendar") { calendarError = null; loadCalendar(range) })
+                }
+                else -> {
+                    loading.addView(title("Loading calendar…"))
+                    loadCalendar(range)
+                }
+            }
+            page.addView(loading, cardParams())
+        } else {
+            page.addView(calendarGrid(visibleData, range, date), cardParams())
+            page.addView(selectedDateDetails(visibleData, date))
+        }
+        addStatus()
+    }
+
+    private fun renderWorkouts() {
+        page.removeAllViews()
+        page.addView(header("Workouts"))
+        addFreshnessRow()
+        if (!secretStore.isAppToken()) {
+            val connect = card()
+            connect.addView(title("Connect your Swim Log account"))
+            connect.addView(body("Connect to see your private workout history."))
+            connect.addView(actionButton("Connect Swim Log") { startAuthorization(incremental = false) })
+            page.addView(connect, cardParams())
+        } else {
+            val info = dashboard
+            if (selectedWorkout != null) {
+                renderWorkoutDetails(selectedWorkout!!, info?.units ?: DisplayUnits())
+            } else if (info == null) {
+                val loading = card()
+                loading.addView(title(if (dashboardLoading || statusText.isBlank()) "Loading your account…" else "Workouts are unavailable"))
+                if (!dashboardLoading && statusText.isNotBlank()) loading.addView(actionButton("Retry loading workouts") { statusText = ""; loadDashboard(force = true) })
+                page.addView(loading, cardParams())
+                if (!dashboardLoading && statusText.isBlank()) loadDashboard()
+            } else {
+                val filters = workoutFilters ?: WorkoutFilters.default(LocalDate.now(info.zone)).also { workoutFilters = it }
+                page.addView(card().apply {
+                    addView(horizontal {
+                        val span = "${filters.startDate.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))} – ${filters.endDate.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}"
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            addView(sectionLabel("WORKOUT HISTORY"))
+                            addView(body(span))
+                        }, LinearLayout.LayoutParams(0, -2, 1f))
+                        val activeFilters = filters.activeCount(LocalDate.now(info.zone))
+                        addView(outlinedButton("Filters${activeFilters.takeIf { it > 0 }?.let { " · $it" }.orEmpty()}") { showWorkoutFilters(filters, info.units) })
+                    })
+                }, cardParams())
+                if (workoutListError != null && !workoutListLoaded) {
+                    page.addView(card().apply {
+                        addView(title("Could not load workouts"))
+                        addView(body(workoutListError.orEmpty()))
+                        addView(actionButton("Retry") { workoutListError = null; loadWorkoutPage(1, force = true) })
+                    }, cardParams())
+                } else if (!workoutListLoaded && workoutListLoading) {
+                    page.addView(card().apply { addView(title("Loading workouts…")) }, cardParams())
+                } else if (!workoutListLoaded) {
+                    page.addView(card().apply { addView(title("Loading workouts…")) }, cardParams())
+                    if (!workoutListLoading && workoutListError == null) loadWorkoutPage(1)
+                } else {
+                    val visible = WorkoutScreenLogic.filter(workoutRows, filters)
+                    if (visible.isEmpty()) {
+                        page.addView(card().apply {
+                            addView(title(if (workoutListLoading) "Loading workouts…" else "No matching workouts"))
+                            addView(body("Try changing or clearing the filters."))
+                        }, cardParams())
+                    } else {
+                        page.addView(body("${visible.size} shown${workoutTotal?.let { " · $it total" }.orEmpty()}"), LinearLayout.LayoutParams(-1, -2).apply {
+                            leftMargin = dp(20); rightMargin = dp(20); bottomMargin = dp(6)
+                        })
+                        page.addView(workoutRowsCard(visible, info.units), cardParams())
+                    }
+                    if (workoutPage < workoutPages) {
+                        page.addView(card().apply {
+                            addView(actionButton(if (workoutListLoading) "Loading more…" else "Load more workouts") {
+                                if (!workoutListLoading) loadWorkoutPage(workoutPage + 1)
+                            })
+                            if (filters.locationQuery.isNotBlank() || filters.minimumDistanceMeters != null || filters.maximumDistanceMeters != null) {
+                                addView(body("Location and distance filters apply to loaded results. Load more to search older workouts."))
+                            }
+                        }, cardParams())
+                    }
+                    if (workoutListError != null) page.addView(card().apply {
+                        addView(body(workoutListError.orEmpty()))
+                        addView(actionButton(if (workoutFailedPage == 1) "Retry refresh" else "Retry loading more") {
+                            val retryPage = workoutFailedPage ?: (workoutPage + 1)
+                            workoutListError = null
+                            loadWorkoutPage(retryPage, force = true)
+                        })
+                    }, cardParams())
+                }
+            }
+        }
+        addStatus()
+    }
+
+    private fun workoutRowsCard(workouts: List<DashboardWorkout>, units: DisplayUnits): View = card().apply {
+        if (workouts.isEmpty()) addView(body("No matching workouts."))
+        workouts.forEachIndexed { index, workout ->
+            if (index > 0) addView(separator())
+            val row = horizontal {
+                addView(ImageView(this@MainActivity).apply {
+                    setImageResource(workoutIcon(workout.type))
+                    contentDescription = activityLabel(workout.type)
+                }, LinearLayout.LayoutParams(dp(42), dp(42)).apply { rightMargin = dp(12) })
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(title(activityLabel(workout.type)))
+                    addView(body(workout.start.format(DateTimeFormatter.ofPattern("EEE, MMM d, yyyy · h:mm a", Locale.getDefault()))))
+                    workout.location?.let { addView(body(it)) }
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                val distance = UnitFormatter.workoutDistance(workout, units).orEmpty()
+                addView(TextView(this@MainActivity).apply {
+                    text = distance
+                    textSize = 14f
+                    setTextColor(NAVY)
+                    gravity = Gravity.CENTER_VERTICAL
+                })
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { openWorkoutDetails(workout) }
+            }
+            addView(row)
+        }
+    }
+
+    private fun showWorkoutFilters(current: WorkoutFilters, units: DisplayUnits) {
+        val types = listOf(null) + WorkoutScreenLogic.activityTypes.filter { landActivitiesAvailable || it in setOf("pool", "open_water") }
+        val typeNames = listOf("All workout types") + types.drop(1).map { activityLabel(it.orEmpty()) }
+        val typePicker = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, typeNames)
+            setSelection(types.indexOf(current.workoutType).coerceAtLeast(0))
+        }
+        val presets = listOf("Last 30 days", "Last 90 days", "Last 6 months", "Year to date", "Custom range")
+        fun presetFor(filters: WorkoutFilters): Int {
+            val today = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+            val ranges = listOf(
+                WorkoutScreenLogic.datePreset(today, "30 days"),
+                WorkoutScreenLogic.datePreset(today, "90 days"),
+                WorkoutScreenLogic.datePreset(today, "6 months"),
+                WorkoutScreenLogic.datePreset(today, "Year to date"),
+            )
+            return ranges.indexOfFirst { it.first == filters.startDate && it.second == filters.endDate }.takeIf { it >= 0 } ?: 4
+        }
+        var startDate = current.startDate
+        var endDate = current.endDate
+        val presetPicker = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, presets)
+            setSelection(presetFor(current))
+        }
+        val startButton = outlinedButton("From ${startDate.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}") {}
+        val endButton = outlinedButton("Through ${endDate.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}") {}
+        fun updateDateButtons() {
+            (startButton as? TextView)?.text = "From ${startDate.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}"
+            (endButton as? TextView)?.text = "Through ${endDate.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}"
+        }
+        fun chooseDate(initial: LocalDate, onChosen: (LocalDate) -> Unit) {
+            DatePickerDialog(this, { _, year, month, day -> onChosen(LocalDate.of(year, month + 1, day)) }, initial.year, initial.monthValue - 1, initial.dayOfMonth).show()
+        }
+        startButton.setOnClickListener { chooseDate(startDate) { startDate = it; presetPicker.setSelection(4); updateDateButtons() } }
+        endButton.setOnClickListener { chooseDate(endDate) { endDate = it; presetPicker.setSelection(4); updateDateButtons() } }
+        presetPicker.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (position == 4) return
+                val today = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+                val presetKey = when (position) {
+                    1 -> "90 days"
+                    2 -> "6 months"
+                    3 -> "Year to date"
+                    else -> "30 days"
+                }
+                val range = WorkoutScreenLogic.datePreset(today, presetKey)
+                startDate = range.first
+                endDate = range.second
+                updateDateButtons()
+            }
+        }
+        val locationInput = EditText(this).apply {
+            hint = "Location contains…"
+            setSingleLine(true)
+            setText(current.locationQuery)
+        }
+        val minInput = EditText(this).apply {
+            hint = "Minimum"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText(current.minimumDistanceMeters?.let { UnitFormatter.distanceFromMeters(it, UnitFormatter.workoutUnit(types[typePicker.selectedItemPosition], units)).toString() }.orEmpty())
+        }
+        val maxInput = EditText(this).apply {
+            hint = "Maximum"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText(current.maximumDistanceMeters?.let { UnitFormatter.distanceFromMeters(it, UnitFormatter.workoutUnit(types[typePicker.selectedItemPosition], units)).toString() }.orEmpty())
+        }
+        val unitLabel = TextView(this).apply {
+            textSize = 12f
+            setTextColor(MUTED)
+            text = "Distance range in ${UnitFormatter.workoutUnit(types[typePicker.selectedItemPosition], units)}"
+            setPadding(0, dp(4), 0, dp(2))
+        }
+        typePicker.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                unitLabel.text = "Distance range in ${UnitFormatter.workoutUnit(types[position], units)}"
+            }
+        }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+            addView(sectionLabel("WORKOUT TYPE")); addView(typePicker)
+            addView(sectionLabel("DATE SPAN"), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }); addView(presetPicker)
+            addView(horizontal { addView(startButton, LinearLayout.LayoutParams(0, -2, 1f)); addView(endButton, LinearLayout.LayoutParams(0, -2, 1f)) })
+            addView(sectionLabel("LOCATION"), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }); addView(locationInput)
+            addView(sectionLabel("DISTANCE RANGE"), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }); addView(unitLabel)
+            addView(horizontal { addView(minInput, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(8) }); addView(maxInput, LinearLayout.LayoutParams(0, -2, 1f)) })
+        }
+        val scroll = ScrollView(this).apply { isFillViewport = true; addView(form) }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Filter workouts")
+            .setView(scroll)
+            .setNegativeButton("Cancel", null)
+            .setNeutralButton("Clear", null)
+            .setPositiveButton("Apply", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val default = WorkoutFilters.default(LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault()))
+                applyWorkoutFilters(default)
+                dialog.dismiss()
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (endDate.isBefore(startDate)) {
+                    (endButton as? TextView)?.error = "End date must be on or after the start date"
+                    return@setOnClickListener
+                }
+                val unit = UnitFormatter.workoutUnit(types[typePicker.selectedItemPosition], units)
+                val minValue = minInput.text.toString().trim().takeIf(String::isNotEmpty)?.toDoubleOrNull()
+                val maxValue = maxInput.text.toString().trim().takeIf(String::isNotEmpty)?.toDoubleOrNull()
+                if ((!minInput.text.isNullOrBlank() && minValue == null) || (!maxInput.text.isNullOrBlank() && maxValue == null)) {
+                    minInput.error = if (minValue == null && !minInput.text.isNullOrBlank()) "Enter a number" else null
+                    maxInput.error = if (maxValue == null && !maxInput.text.isNullOrBlank()) "Enter a number" else null
+                    return@setOnClickListener
+                }
+                val minMeters = minValue?.let { UnitFormatter.distanceToMeters(it, unit) }
+                val maxMeters = maxValue?.let { UnitFormatter.distanceToMeters(it, unit) }
+                if (minMeters != null && maxMeters != null && minMeters > maxMeters) {
+                    maxInput.error = "Maximum must be at least the minimum"
+                    return@setOnClickListener
+                }
+                applyWorkoutFilters(
+                    WorkoutFilters(types[typePicker.selectedItemPosition], startDate, endDate, locationInput.text.toString().trim(), minMeters, maxMeters),
+                )
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun applyWorkoutFilters(filters: WorkoutFilters) {
+        val old = workoutFilters
+        val serverFilterChanged = old == null || old.workoutType != filters.workoutType || old.startDate != filters.startDate || old.endDate != filters.endDate
+        workoutFilters = filters
+        workoutListError = null
+        workoutFailedPage = null
+        if (serverFilterChanged) {
+            workoutListRequestId++
+            workoutListLoading = false
+            workoutListLoaded = false
+            workoutRows = emptyList()
+            workoutPage = 0
+            workoutPages = 1
+            workoutTotal = null
+            workoutListFetchedAt = 0L
+        }
+        renderWorkouts()
+    }
+
+    private fun openWorkoutDetails(workout: DashboardWorkout) {
+        workoutReturnTab = currentTab
+        selectedWorkout = workout
+        workoutDetailSections = null
+        workoutDetailError = null
+        workoutDetailLoading = false
+        currentTab = Tab.WORKOUTS
+        workoutDetailBackCallback.isEnabled = true
+        showScreen(Tab.WORKOUTS)
+        loadWorkoutDetails(workout.id)
+    }
+
+    private fun closeWorkoutDetails() {
+        workoutDetailRequestId++
+        selectedWorkout = null
+        workoutDetailSections = null
+        workoutDetailError = null
+        workoutDetailLoading = false
+        workoutDetailBackCallback.isEnabled = false
+        showScreen(workoutReturnTab)
+    }
+
+    private fun renderWorkoutDetails(workout: DashboardWorkout, units: DisplayUnits) {
+        page.addView(actionButton("‹  Back to workouts") { closeWorkoutDetails() }, cardParams())
+        page.addView(card().apply {
+            addView(sectionLabel("WORKOUT"))
+            addView(title(activityLabel(workout.type)))
+            addView(body(workout.start.format(DateTimeFormatter.ofPattern("EEEE, MMM d, yyyy · h:mm a", Locale.getDefault()))))
+            UnitFormatter.workoutDistance(workout, units)?.let { addView(body("Distance: $it")) }
+            workout.elapsedMs?.let { addView(body("Duration: ${durationLabel(it)}")) }
+            workout.location?.let { addView(body("Location: $it")) }
+            workout.primaryStroke?.let { addView(body("Primary stroke: ${it.replaceFirstChar(Char::uppercase)}")) }
+            workout.averageHeartRate?.let { addView(body("Average heart rate: ${it.toInt()} bpm")) }
+            workout.maxHeartRate?.let { addView(body("Maximum heart rate: ${it.toInt()} bpm")) }
+            workout.averageCadence?.let { addView(body("Average cadence: ${it.toInt()}")) }
+            workout.maxCadence?.let { addView(body("Maximum cadence: ${it.toInt()}")) }
+        }, cardParams())
+        when {
+            workoutDetailLoading -> page.addView(card().apply { addView(title("Loading workout details…")) }, cardParams())
+            workoutDetailError != null -> page.addView(card().apply {
+                addView(title("Workout details unavailable"))
+                addView(body(workoutDetailError.orEmpty()))
+                addView(actionButton("Retry") { loadWorkoutDetails(workout.id) })
+            }, cardParams())
+            workoutDetailSections != null -> workoutDetailSections.orEmpty().forEach { section ->
+                val sectionCard = card()
+                val sectionContent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                section.rows.forEach { sectionContent.addView(body(it)) }
+                if (section.performances.isNotEmpty()) {
+                    sectionContent.addView(body("Pace comparison · longer bars are faster"))
+                    section.performances.forEach { tile ->
+                        sectionContent.addView(workoutPerformanceTile(tile), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+                    }
+                }
+                section.tiles.forEach { tile ->
+                    sectionContent.addView(workoutDetailTile(tile), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+                }
+                if (section.collapsedByDefault) {
+                    val indicator = TextView(this).apply {
+                        text = "⌄"
+                        textSize = 18f
+                        setTextColor(MUTED)
+                    }
+                    val header = horizontal {
+                        addView(sectionLabel(section.title.uppercase(Locale.getDefault())), LinearLayout.LayoutParams(0, -2, 1f))
+                        addView(indicator)
+                    }.apply {
+                        isClickable = true
+                        isFocusable = true
+                        contentDescription = "${section.title}. Expand details."
+                    }
+                    sectionContent.visibility = View.GONE
+                    sectionCard.addView(header)
+                    sectionCard.addView(sectionContent)
+                    header.setOnClickListener {
+                        val expanded = sectionContent.visibility != View.VISIBLE
+                        sectionContent.visibility = if (expanded) View.VISIBLE else View.GONE
+                        indicator.text = if (expanded) "⌃" else "⌄"
+                        header.contentDescription = "${section.title}. ${if (expanded) "Collapse" else "Expand"} details."
+                        header.announceForAccessibility("${section.title} ${if (expanded) "expanded" else "collapsed"}")
+                    }
+                } else {
+                    sectionCard.addView(sectionLabel(section.title.uppercase(Locale.getDefault())))
+                    sectionCard.addView(sectionContent)
+                }
+                page.addView(sectionCard, cardParams())
+            }
+        }
+    }
+
+    private fun workoutPerformanceTile(tile: com.cmolnar65.swimlog.account.WorkoutPerformanceTile): View {
+        val accent = when (tile.stroke.uppercase(Locale.getDefault())) {
+            "FREESTYLE" -> 0xFF7A57C5.toInt()
+            "MIXED" -> 0xFF3D8A58.toInt()
+            "BREASTSTROKE" -> 0xFFC84545.toInt()
+            "BUTTERFLY" -> 0xFF3975B8.toInt()
+            "BACKSTROKE" -> 0xFFE58A32.toInt()
+            else -> NAVY
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = GradientDrawable().apply {
+                setColor(WHITE)
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), BORDER)
+            }
+        }
+        card.addView(View(this).apply { setBackgroundColor(accent) }, LinearLayout.LayoutParams(dp(4), -1))
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, 0, 0)
+        }
+        val labels = horizontal {
+            addView(TextView(this@MainActivity).apply {
+                text = listOf(tile.distanceLabel, tile.stroke).filter(String::isNotBlank).joinToString(" · ")
+                textSize = 13f
+                setTextColor(MUTED)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            if (tile.isPersonalBest) addView(TextView(this@MainActivity).apply {
+                text = "PERSONAL BEST"
+                textSize = 10f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(accent)
+                contentDescription = "Personal best"
+            })
+        }
+        content.addView(labels)
+        content.addView(horizontal {
+            addView(TextView(this@MainActivity).apply {
+                text = tile.durationLabel
+                textSize = 21f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(NAVY)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(TextView(this@MainActivity).apply {
+                text = tile.paceLabel
+                textSize = 13f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(TEXT)
+                gravity = Gravity.END
+                contentDescription = "Pace ${tile.paceLabel}"
+            })
+        })
+        content.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = tile.relativePace
+            progressTintList = android.content.res.ColorStateList.valueOf(accent)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0xFFE6EAF0.toInt())
+            contentDescription = "Relative pace for ${tile.distanceLabel}; longer bars indicate faster pace among listed performances."
+        }, LinearLayout.LayoutParams(-1, dp(10)).apply { topMargin = dp(7) })
+        card.addView(content, LinearLayout.LayoutParams(0, -2, 1f))
+        return card
+    }
+
+    private fun workoutDetailTile(tile: com.cmolnar65.swimlog.account.WorkoutDetailTile): View {
+        val hasExpandableContent = tile.children.isNotEmpty() || tile.details.isNotEmpty()
+        val expandedByDefault = hasExpandableContent && tile.expandedByDefault
+        val tileCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                setColor(if (tile.isRest) PALE else WHITE)
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), BORDER)
+            }
+            isClickable = hasExpandableContent
+            isFocusable = isClickable
+        }
+        val detailRows = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (expandedByDefault) View.VISIBLE else View.GONE
+            setPadding(0, dp(6), 0, 0)
+        }
+        val expandIndicator = TextView(this).apply {
+            text = when {
+                !hasExpandableContent -> ""
+                expandedByDefault -> "⌃"
+                else -> "⌄"
+            }
+            textSize = 18f
+            setTextColor(MUTED)
+        }
+        tileCard.addView(horizontal {
+            addView(TextView(this@MainActivity).apply {
+                text = tile.title
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (tile.isRest) MUTED else NAVY)
+                contentDescription = tile.title
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(TextView(this@MainActivity).apply {
+                text = tile.summary
+                textSize = 13f
+                setTextColor(TEXT)
+                gravity = Gravity.END
+            })
+            addView(expandIndicator, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(5) })
+        })
+        tile.graphProgress?.let { value ->
+            tileCard.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = value
+                progressTintList = android.content.res.ColorStateList.valueOf(if (tile.isRest) MUTED else NAVY)
+                progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0xFFE6EAF0.toInt())
+                contentDescription = "Interval distance relative to the longest interval in this workout."
+            }, LinearLayout.LayoutParams(-1, dp(7)).apply { topMargin = dp(4) })
+        }
+        tile.details.forEach { detailRows.addView(body(it)) }
+        tile.children.forEach { child ->
+            detailRows.addView(workoutDetailTile(child), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(5) })
+        }
+        if (hasExpandableContent) {
+            tileCard.addView(detailRows)
+            tileCard.setOnClickListener {
+                val expanded = detailRows.visibility != View.VISIBLE
+                detailRows.visibility = if (expanded) View.VISIBLE else View.GONE
+                expandIndicator.text = if (expanded) "⌃" else "⌄"
+                tileCard.announceForAccessibility(if (expanded) "${tile.title} expanded" else "${tile.title} collapsed")
+            }
+        }
+        return tileCard
+    }
+
+    private fun loadWorkoutPage(pageNumber: Int, force: Boolean = false) {
+        if (!cachePrimed || workoutListLoading || dashboard == null || !secretStore.isAppToken()) return
+        val filters = workoutFilters ?: WorkoutFilters.default(LocalDate.now(dashboard!!.zone)).also { workoutFilters = it }
+        val partition = cachePartition ?: secretStore.ensureCachePartition().also { cachePartition = it }
+        val cacheKey = CachePolicy.workoutsKey(partition, filters.startDate, filters.endDate, filters.workoutType)
+        if (pageNumber == 1 && !force && workoutListLoaded && workoutFilters == filters &&
+            CachePolicy.isFresh(workoutListFetchedAt, System.currentTimeMillis())
+        ) return
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val requestId = ++workoutListRequestId
+        workoutListLoading = true
+        workoutListError = null
+        workoutFailedPage = null
+        updateRefreshIndicator()
+        if (currentTab == Tab.WORKOUTS) renderWorkouts()
+        lifecycleScope.launch {
+            try {
+                if (pageNumber == 1 && !force) {
+                    val cached = runCatching { serverCache.read(cacheKey) }.getOrNull()
+                    if (requestId != workoutListRequestId || !isCurrentConnection(site, token)) return@launch
+                    if (cached != null) {
+                        val snapshot = runCatching { ScreenCacheCodec.decodeWorkoutList(cached.value) }.getOrNull()
+                        if (snapshot != null) {
+                            workoutRows = snapshot.workouts.map { it.toWorkout() }
+                            workoutPage = snapshot.page
+                            workoutPages = snapshot.pages.coerceAtLeast(1)
+                            workoutTotal = snapshot.total
+                            workoutListFetchedAt = cached.savedAtMillis
+                            workoutListLoaded = true
+                            if (currentTab == Tab.WORKOUTS) renderWorkouts()
+                            if (CachePolicy.isFresh(cached.savedAtMillis, System.currentTimeMillis())) return@launch
+                        } else runCatching { serverCache.delete(cacheKey) }
+                    }
+                }
+
+                val zone = dashboard?.zone ?: ZoneId.systemDefault()
+                val parameters = mutableListOf(
+                    "date_from=${filters.startDate}",
+                    "date_to=${filters.endDate}",
+                    "per_page=100",
+                    "page=$pageNumber",
+                )
+                filters.workoutType?.let { parameters += "workout_type=$it" }
+                if (landActivitiesAvailable) parameters += "include_land=1"
+                val response = appApi.get(site, token, "workouts?${parameters.joinToString("&")}")
+                val result: WorkoutPage = WorkoutScreenLogic.parsePage(response, zone)
+                if (requestId != workoutListRequestId || !isCurrentConnection(site, token)) return@launch
+                workoutRows = if (pageNumber == 1) result.workouts else (workoutRows + result.workouts).distinctBy { it.id }.sortedByDescending { it.start }
+                workoutPage = result.page
+                workoutPages = result.pages
+                workoutTotal = result.total
+                workoutListFetchedAt = System.currentTimeMillis()
+                workoutListLoaded = true
+                val snapshot = ScreenCacheCodec.workoutListSnapshot(workoutRows, workoutPage, workoutPages, workoutTotal)
+                runCatching { serverCache.write(cacheKey, ScreenCacheCodec.encodeWorkoutList(snapshot), workoutListFetchedAt) }
+            } catch (_: AppApiNetworkException) {
+                if (requestId == workoutListRequestId && isCurrentConnection(site, token)) {
+                    workoutListError = "Check your connection, then retry."
+                    workoutFailedPage = pageNumber
+                }
+            } catch (failure: AppApiRequestException) {
+                if (requestId == workoutListRequestId && isCurrentConnection(site, token)) {
+                    workoutListError = if (failure.status == 403) "Swim Log denied workout history access. Check REST API Access in your account settings." else "Try again in a moment."
+                    workoutFailedPage = pageNumber
+                }
+            } catch (_: Exception) {
+                if (requestId == workoutListRequestId && isCurrentConnection(site, token)) {
+                    workoutListError = "Could not load workouts. Try again."
+                    workoutFailedPage = pageNumber
+                }
+            } finally {
+                if (requestId == workoutListRequestId) {
+                    workoutListLoading = false
+                    updateRefreshIndicator()
+                    if (currentTab == Tab.WORKOUTS) renderWorkouts()
+                }
+            }
+        }
+    }
+
+    private fun loadWorkoutDetails(workoutId: Long) {
+        if (workoutDetailLoading || !secretStore.isAppToken()) return
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val requestId = ++workoutDetailRequestId
+        workoutDetailLoading = true
+        workoutDetailError = null
+        if (currentTab == Tab.WORKOUTS) renderWorkouts()
+        lifecycleScope.launch {
+            try {
+                val raw = appApi.get(site, token, "workouts/$workoutId")
+                val units = dashboard?.units ?: DisplayUnits()
+                val sections = WorkoutDetailParser.parse(raw, UnitFormatter.workoutUnit(selectedWorkout?.type, units), units.showSecondary)
+                if (requestId != workoutDetailRequestId || !isCurrentConnection(site, token)) return@launch
+                if (sections.isEmpty()) workoutDetailError = "No additional details are available for this workout."
+                else workoutDetailSections = sections
+            } catch (_: AppApiNetworkException) {
+                if (requestId == workoutDetailRequestId && isCurrentConnection(site, token)) workoutDetailError = "Check your connection, then retry."
+            } catch (failure: AppApiRequestException) {
+                if (requestId == workoutDetailRequestId && isCurrentConnection(site, token)) {
+                    workoutDetailError = if (failure.status == 404) "This workout is no longer available." else "Workout details could not be loaded. Try again."
+                }
+            } catch (_: Exception) {
+                if (requestId == workoutDetailRequestId && isCurrentConnection(site, token)) workoutDetailError = "Workout details could not be loaded. Try again."
+            } finally {
+                if (requestId == workoutDetailRequestId) {
+                    workoutDetailLoading = false
+                    if (currentTab == Tab.WORKOUTS) renderWorkouts()
+                }
+            }
+        }
+    }
+
+    private fun durationLabel(millis: Long): String {
+        val seconds = millis.coerceAtLeast(0) / 1000
+        val hours = seconds / 3600
+        val minutes = (seconds % 3600) / 60
+        val remainder = seconds % 60
+        return if (hours > 0) "%d:%02d:%02d".format(hours, minutes, remainder) else "%d:%02d".format(minutes, remainder)
+    }
+
+    private fun calendarCursor(): LocalDate = selectedCalendarDate ?: LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+
+    private fun calendarControls(range: CalendarDateRange): View = card().apply {
+        addView(horizontal {
+            addView(calendarArrow("‹", "Previous period") { shiftCalendar(-1) }, LinearLayout.LayoutParams(dp(36), dp(40)))
+            val heading = if (calendarMonthMode) {
+                calendarCursor().format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault()))
+            } else {
+                val start = range.start
+                val end = range.endInclusive
+                val first = start.format(DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()))
+                val last = if (start.year == end.year && start.month == end.month) end.format(DateTimeFormatter.ofPattern("d", Locale.getDefault()))
+                    else end.format(DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()))
+                "$first – $last"
+            }
+            addView(TextView(this@MainActivity).apply {
+                text = heading
+                gravity = Gravity.CENTER
+                textSize = 19f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(NAVY)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(calendarArrow("›", "Next period") { shiftCalendar(1) }, LinearLayout.LayoutParams(dp(36), dp(40)))
+            addView(outlinedButton("Today") {
+                selectedCalendarDate = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+                calendarError = null
+                renderCalendar()
+            }, LinearLayout.LayoutParams(dp(68), dp(36)).apply { leftMargin = dp(6) })
+        })
+        addView(periodSelector(), LinearLayout.LayoutParams(-1, dp(40)).apply { topMargin = dp(8) })
+    }
+
+    private fun calendarArrow(label: String, description: String, action: () -> Unit): View = TextView(this).apply {
+        text = label
+        contentDescription = description
+        gravity = Gravity.CENTER
+        textSize = 27f
+        setTextColor(BLUE)
+        isClickable = true
+        isFocusable = true
+        setOnClickListener { action() }
+    }
+
+    private fun outlinedButton(label: String, action: () -> Unit): View = TextView(this).apply {
+        text = label
+        gravity = Gravity.CENTER
+        textSize = 13f
+        setTypeface(null, Typeface.BOLD)
+        setTextColor(BLUE)
+        isClickable = true
+        isFocusable = true
+        background = GradientDrawable().apply { setColor(WHITE); cornerRadius = dp(12).toFloat(); setStroke(dp(1), BLUE) }
+        setOnClickListener { action() }
+    }
+
+    private fun periodSelector(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        background = GradientDrawable().apply { setColor(WHITE); cornerRadius = dp(12).toFloat(); setStroke(dp(1), BLUE) }
+        listOf(true to "Month", false to "Week").forEach { (month, label) ->
+            val selected = calendarMonthMode == month
+            addView(TextView(this@MainActivity).apply {
+                text = label
+                gravity = Gravity.CENTER
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (selected) WHITE else BLUE)
+                background = if (selected) GradientDrawable().apply { setColor(BLUE); cornerRadius = dp(10).toFloat() } else null
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    if (calendarMonthMode != month) {
+                        calendarMonthMode = month
+                        calendarError = null
+                        renderCalendar()
+                    }
+                }
+            }, LinearLayout.LayoutParams(0, -1, 1f).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
+        }
+    }
+
+    private fun shiftCalendar(direction: Int) {
+        val date = calendarCursor()
+        selectedCalendarDate = if (calendarMonthMode) {
+            val target = date.withDayOfMonth(1).plusMonths(direction.toLong())
+            target.withDayOfMonth(minOf(date.dayOfMonth, target.lengthOfMonth()))
+        } else date.plusWeeks(direction.toLong())
+        calendarError = null
+        renderCalendar()
+    }
+
+    private fun calendarGrid(data: CalendarData, range: CalendarDateRange, selectedDate: LocalDate): View = card().apply {
+        val weekdays = (0..6).map { configuredWeekStart.plus(it.toLong()) }
+        val weekdayRow = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            weekdays.forEach { day ->
+                addView(TextView(this@MainActivity).apply {
+                    text = day.getDisplayName(TextStyle.SHORT, Locale.getDefault())
+                    gravity = Gravity.CENTER
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(MUTED)
+                }, LinearLayout.LayoutParams(0, dp(28), 1f))
+            }
+        }
+        addView(weekdayRow)
+        addView(separator())
+        val cellCount = if (calendarMonthMode) 42 else 7
+        val totalRows = cellCount / 7
+        repeat(totalRows) { rowIndex ->
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                for (column in 0..6) {
+                    val date = range.start.plusDays((rowIndex * 7 + column).toLong())
+                    addView(calendarDayCell(date, data, selectedDate, calendarMonthMode && date.month != calendarCursor().month),
+                        LinearLayout.LayoutParams(0, if (calendarMonthMode) dp(54) else dp(68), 1f))
+                }
+            }
+            addView(row)
+            if (rowIndex < totalRows - 1) addView(separator())
+        }
+        addView(separator())
+        addView(calendarLegend())
+    }
+
+    private fun calendarDayCell(date: LocalDate, data: CalendarData, selectedDate: LocalDate, outsideMonth: Boolean): View {
+        val dayWorkouts = data.workouts.filter { it.start.toLocalDate() == date }
+        val dayPlans = data.plans.filter { it.date == date }
+        val dayEvents = data.events.filter { it.date == date }
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(1), 0, dp(1))
+            isClickable = true
+            isFocusable = true
+            contentDescription = buildString {
+                append(date.format(DateTimeFormatter.ofPattern("MMMM d", Locale.getDefault())))
+                if (dayWorkouts.isNotEmpty()) append(", ${dayWorkouts.size} workout${if (dayWorkouts.size == 1) "" else "s"}")
+                if (dayPlans.isNotEmpty()) append(", ${dayPlans.size} planned")
+                if (dayEvents.isNotEmpty()) append(", ${dayEvents.size} event${if (dayEvents.size == 1) "" else "s"}")
+            }
+            setOnClickListener {
+                selectedCalendarDate = date
+                renderCalendar()
+            }
+        }
+        val selected = date == selectedDate
+        cell.addView(TextView(this).apply {
+            text = date.dayOfMonth.toString()
+            gravity = Gravity.CENTER
+            textSize = 14f
+            setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+            setTextColor(if (outsideMonth) MUTED else NAVY)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (selected) 0xFFD8F0FF.toInt() else android.graphics.Color.TRANSPARENT)
+                if (selected) setStroke(dp(1), BLUE)
+            }
+        }, LinearLayout.LayoutParams(dp(30), dp(30)))
+        val markers = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        dayWorkouts.map { workoutIcon(it.type) }.distinct().take(2).forEach { icon ->
+            markers.addView(ImageView(this).apply { setImageResource(icon); contentDescription = null }, LinearLayout.LayoutParams(dp(13), dp(13)))
+        }
+        if (dayWorkouts.map { workoutIcon(it.type) }.distinct().size > 2) {
+            markers.addView(TextView(this).apply { text = "+"; textSize = 9f; setTextColor(BLUE) })
+        }
+        if (dayPlans.isNotEmpty()) markers.addView(calendarDot(0xFF32B85A.toInt()))
+        if (dayEvents.isNotEmpty()) markers.addView(calendarDot(NAVY))
+        cell.addView(markers, LinearLayout.LayoutParams(-1, dp(16)))
+        return cell
+    }
+
+    private fun calendarDot(color: Int): View = View(this).apply {
+        background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
+        layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply { leftMargin = dp(2); rightMargin = dp(2) }
+    }
+
+    private fun calendarLegend(): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        addView(calendarLegendItem(R.drawable.ic_workout_pool, null, "Swim"), LinearLayout.LayoutParams(0, dp(28), 1f))
+        addView(calendarLegendItem(R.drawable.ic_workout_run, null, "Workout"), LinearLayout.LayoutParams(0, dp(28), 1f))
+        addView(calendarLegendItem(null, 0xFF32B85A.toInt(), "Planned"), LinearLayout.LayoutParams(0, dp(28), 1f))
+        addView(calendarLegendItem(null, NAVY, "Event"), LinearLayout.LayoutParams(0, dp(28), 1f))
+    }
+
+    private fun calendarLegendItem(icon: Int?, dotColor: Int?, label: String): View = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        if (icon != null) addView(ImageView(this@MainActivity).apply { setImageResource(icon) }, LinearLayout.LayoutParams(dp(15), dp(15)))
+        else addView(calendarDot(dotColor ?: NAVY))
+        addView(TextView(this@MainActivity).apply { text = label; textSize = 10f; setTextColor(TEXT); setPadding(dp(3), 0, 0, 0) })
+    }
+
+    private fun selectedDateDetails(data: CalendarData, date: LocalDate): View {
+        val section = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        section.addView(TextView(this).apply {
+            val today = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+            text = if (date == today) "Today, ${date.format(DateTimeFormatter.ofPattern("MMM d", Locale.getDefault()))}"
+                else date.format(DateTimeFormatter.ofPattern("EEEE, MMM d", Locale.getDefault()))
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(NAVY)
+            setPadding(dp(18), dp(10), dp(18), dp(2))
+        })
+        val workouts = data.workouts.filter { it.start.toLocalDate() == date }.sortedBy { it.start }
+        val plans = data.plans.filter { it.date == date }
+        val events = data.events.filter { it.date == date }
+        if (workouts.isEmpty() && plans.isEmpty() && events.isEmpty()) {
+            section.addView(card().apply { addView(body("No workouts, plans, or events for this day.")) }, cardParams())
+        }
+        workouts.forEach { workout ->
+            val detail = buildList {
+                UnitFormatter.workoutDistance(workout, dashboard?.units ?: DisplayUnits())?.let(::add)
+                workout.start.format(DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault())).let(::add)
+            }.joinToString(" · ")
+            section.addView(calendarEntry(workoutIcon(workout.type), activityLabel(workout.type), detail), cardParams())
+        }
+        plans.forEach { plan ->
+            val prefix = if (plan.status == "completed") "Completed plan" else "Planned"
+            val details = buildList {
+                plan.distanceMeters?.let { add(UnitFormatter.planned(it, plan.type, dashboard?.units ?: DisplayUnits())) }
+                plan.startTime?.let { formatCalendarTime(it)?.let(::add) }
+            }.joinToString(" · ")
+            section.addView(calendarEntry(R.drawable.ic_calendar_marker, "$prefix: ${plan.title}", details), cardParams())
+        }
+        events.forEach { event ->
+            val details = listOfNotNull(event.startTime?.let(::formatCalendarTime), event.location).joinToString(" · ").ifBlank { "Event" }
+            section.addView(calendarEntry(R.drawable.ic_calendar_marker, event.title, details), cardParams())
+        }
+        return section
+    }
+
+    private fun calendarEntry(icon: Int, heading: String, detail: String): View = card().apply {
+        addView(horizontal {
+            addView(ImageView(this@MainActivity).apply { setImageResource(icon); contentDescription = null },
+                LinearLayout.LayoutParams(dp(38), dp(38)).apply { rightMargin = dp(12) })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(title(heading))
+                if (detail.isNotBlank()) addView(body(detail))
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        })
+    }
+
+    private fun formatCalendarTime(value: String): String? {
+        val normalized = value.trim().take(5)
+        return runCatching { java.time.LocalTime.parse(normalized).format(DateTimeFormatter.ofPattern("h:mm a", Locale.getDefault())) }.getOrNull()
+    }
+
+    private fun summaryCard(data: DashboardData): View {
+        val start = if (showingMonth) LocalDate.now(data.zone).withDayOfMonth(1) else weekStart(LocalDate.now(data.zone), data.zone)
+        val end = LocalDate.now(data.zone).plusDays(1)
+        val summary = data.summary(start, end)
+        val endLabel = if (showingMonth) "This month" else "This week"
+        return card().apply {
+            isClickable = true
+            contentDescription = "$endLabel swim total; tap to switch period"
             setOnClickListener { showingMonth = !showingMonth; renderDashboard() }
             addView(horizontal {
                 addView(sectionLabel(endLabel.uppercase()), LinearLayout.LayoutParams(0, -2, 1f))
