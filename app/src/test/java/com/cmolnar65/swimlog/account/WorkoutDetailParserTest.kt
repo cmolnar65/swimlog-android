@@ -26,10 +26,48 @@ class WorkoutDetailParserTest {
         assertEquals(2, intervals.size)
         assertEquals("Interval 1", intervals[0].title)
         assertEquals("50 m · 0:40", intervals[0].summary)
+        assertFalse(intervals[0].expandedByDefault)
         assertEquals(listOf("Length 1", "Length 2", "Rest"), intervals[0].children.map { it.title })
         assertEquals("0:10", intervals[0].children.last().summary)
         assertEquals(100, intervals[0].graphProgress)
         assertEquals(50, intervals[1].graphProgress)
+    }
+
+    @Test fun missingStartOffsetsUseDurationsToKeepLengthsInsideCollapsedIntervals() {
+        val sections = WorkoutDetailParser.parse(
+            """{"workout_type":"pool","laps":[
+              {"sequence_no":1,"distance_m":50,"elapsed_time_ms":40000},
+              {"sequence_no":2,"distance_m":25,"elapsed_time_ms":20000}
+            ],"lengths":[
+              {"sequence_no":1,"distance_m":25,"elapsed_time_ms":15000,"length_type":"active"},
+              {"sequence_no":2,"distance_m":25,"elapsed_time_ms":15000,"length_type":"active"},
+              {"sequence_no":3,"elapsed_time_ms":10000,"length_type":"rest"},
+              {"sequence_no":4,"distance_m":25,"elapsed_time_ms":20000,"length_type":"active"}
+            ]}""",
+        )
+        val intervals = sections.single { it.title == "Intervals & lengths" }.tiles
+
+        assertEquals(listOf("Interval 1", "Interval 2"), intervals.map { it.title })
+        assertEquals(listOf("Length 1", "Length 2", "Rest"), intervals[0].children.map { it.title })
+        assertEquals(listOf("Length 4"), intervals[1].children.map { it.title })
+        assertTrue(intervals.all { !it.expandedByDefault })
+    }
+
+    @Test fun lengthsWithoutAnyGroupingTimesStayBehindOneCollapsedCard() {
+        val sections = WorkoutDetailParser.parse(
+            """{"workout_type":"pool","laps":[
+              {"sequence_no":1,"start_offset_ms":0,"distance_m":50},
+              {"sequence_no":2,"start_offset_ms":60000,"distance_m":50}
+            ],"lengths":[
+              {"sequence_no":1,"distance_m":25},
+              {"sequence_no":2,"distance_m":25}
+            ]}""",
+        )
+        val intervals = sections.single { it.title == "Intervals & lengths" }.tiles
+
+        assertEquals(listOf("Interval 1", "Interval 2", "Other lengths"), intervals.map { it.title })
+        assertEquals(2, intervals.last().children.size)
+        assertFalse(intervals.last().expandedByDefault)
     }
 
     @Test fun performancesUseVisualPaceBarsAndPreservePersonalBestLabels() {
@@ -58,15 +96,18 @@ class WorkoutDetailParserTest {
               {"sequence_no":2,"elapsed_time_ms":20000,"length_type":"rest"}
             ]}""",
         )
-        val performance = sections.single { it.title == "Intervals & lengths" }
+        val lengths = sections.single { it.title == "Intervals & lengths" }.tiles.single()
 
-        assertEquals(2, performance.tiles.size)
-        assertEquals("Length 1", performance.tiles[0].title)
-        assertEquals("25 m · Freestyle · 0:30", performance.tiles[0].summary)
-        assertEquals(listOf("Stroke count: 18", "Type: Active"), performance.tiles[0].details)
-        assertEquals("Rest", performance.tiles[1].title)
-        assertEquals("0:20", performance.tiles[1].summary)
-        assertTrue(performance.tiles[1].isRest)
+        assertEquals("Lengths", lengths.title)
+        assertEquals("2 lengths", lengths.summary)
+        assertFalse(lengths.expandedByDefault)
+        assertEquals(2, lengths.children.size)
+        assertEquals("Length 1", lengths.children[0].title)
+        assertEquals("25 m · Freestyle · 0:30", lengths.children[0].summary)
+        assertEquals(listOf("Stroke count: 18", "Type: Active"), lengths.children[0].details)
+        assertEquals("Rest", lengths.children[1].title)
+        assertEquals("0:20", lengths.children[1].summary)
+        assertTrue(lengths.children[1].isRest)
     }
 
     @Test fun repeatedSummaryFieldsAndLongDetailListsStartCollapsed() {

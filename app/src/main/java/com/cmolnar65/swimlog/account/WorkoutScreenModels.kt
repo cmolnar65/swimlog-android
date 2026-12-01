@@ -48,6 +48,7 @@ internal data class WorkoutDetailTile(
     val isRest: Boolean = false,
     val children: List<WorkoutDetailTile> = emptyList(),
     val graphProgress: Int? = null,
+    val expandedByDefault: Boolean = false,
 )
 internal data class WorkoutPerformanceTile(
     val distanceLabel: String,
@@ -193,6 +194,7 @@ internal object WorkoutDetailParser {
         val tile: WorkoutDetailTile,
         val startOffsetMs: Long?,
         val distanceMeters: Double?,
+        val elapsedTimeMs: Long?,
     )
 
     private fun parseIntervalRecords(
@@ -235,6 +237,7 @@ internal object WorkoutDetailParser {
                 ),
                 startOffsetMs = row.number("start_offset_ms")?.toLong()?.takeIf { it >= 0 },
                 distanceMeters = distance,
+                elapsedTimeMs = elapsed,
             )
         }
     }
@@ -245,16 +248,28 @@ internal object WorkoutDetailParser {
         distanceUnit: String,
         showSecondary: Boolean,
     ): List<WorkoutDetailTile> {
-        val laps = parseIntervalRecords(lapsValue, "laps", distanceUnit, showSecondary)
-        val lengths = parseIntervalRecords(lengthsValue, "lengths", distanceUnit, showSecondary)
-        if (laps.isEmpty()) return withDistanceBars(lengths)
+        val laps = inferStartOffsets(parseIntervalRecords(lapsValue, "laps", distanceUnit, showSecondary))
+        val lengths = inferStartOffsets(parseIntervalRecords(lengthsValue, "lengths", distanceUnit, showSecondary))
+        if (laps.isEmpty()) {
+            val lengthTiles = withDistanceBars(lengths)
+            if (lengthTiles.isEmpty()) return emptyList()
+            return listOf(
+                WorkoutDetailTile(
+                    title = "Lengths",
+                    summary = "${lengthTiles.size} lengths",
+                    details = emptyList(),
+                    children = lengthTiles,
+                ),
+            )
+        }
 
         val groupedLengths = MutableList(laps.size) { mutableListOf<ParsedInterval>() }
         val ungrouped = mutableListOf<ParsedInterval>()
         lengths.forEach { length ->
             val offset = length.startOffsetMs
-            val parent = if (offset == null) null else laps.indices.lastOrNull { index ->
-                laps[index].startOffsetMs?.let { offset >= it } == true
+            val parent = if (offset == null) null else {
+                laps.indices.lastOrNull { index -> laps[index].startOffsetMs?.let { offset >= it } == true }
+                    ?: laps.indices.firstOrNull()
             }
             if (parent == null) ungrouped += length else groupedLengths[parent] += length
         }
@@ -275,8 +290,29 @@ internal object WorkoutDetailParser {
                 graphProgress = null,
             ) to graphDistance
         }
-        val topRecords = intervalGroups.map { (tile, distance) -> ParsedInterval(tile, null, distance) }
-        return withDistanceBars(topRecords) + withDistanceBars(ungrouped)
+        val topRecords = intervalGroups.map { (tile, distance) -> ParsedInterval(tile, null, distance, null) }
+        val remainingLengths = if (ungrouped.isEmpty()) emptyList() else listOf(
+            WorkoutDetailTile(
+                title = "Other lengths",
+                summary = "${ungrouped.size} lengths",
+                details = emptyList(),
+                children = withDistanceBars(ungrouped),
+            ),
+        )
+        return withDistanceBars(topRecords) + remainingLengths
+    }
+
+    /** Uses elapsed durations to group lengths when the API omits start offsets. */
+    private fun inferStartOffsets(records: List<ParsedInterval>): List<ParsedInterval> {
+        if (records.isEmpty() || records.none { it.startOffsetMs != null || it.elapsedTimeMs != null }) return records
+
+        var nextOffset = 0L
+        return records.map { record ->
+            val startOffset = record.startOffsetMs ?: nextOffset
+            val endOffset = startOffset + (record.elapsedTimeMs ?: 0L)
+            nextOffset = maxOf(nextOffset, endOffset)
+            record.copy(startOffsetMs = startOffset)
+        }
     }
 
     private fun withDistanceBars(records: List<ParsedInterval>): List<WorkoutDetailTile> {
