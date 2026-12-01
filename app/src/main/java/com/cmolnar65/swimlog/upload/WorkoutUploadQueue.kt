@@ -34,7 +34,7 @@ internal class WorkoutUploadQueue(context: Context) {
     private val mutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun add(uri: Uri, accountKey: String): QueuedWorkoutFile = mutex.withLock {
+    suspend fun add(uri: Uri, accountKey: String, locationId: Long? = null, locationName: String? = null): QueuedWorkoutFile = mutex.withLock {
         withContext(Dispatchers.IO) {
             val (name, declaredSize) = selectedFileDetails(uri)
             if (!WorkoutFilePolicy.isSupported(name)) throw IllegalArgumentException("Choose a FIT, CSV, GPX, TCX, ZIP, or GZ workout file.")
@@ -75,6 +75,8 @@ internal class WorkoutUploadQueue(context: Context) {
                     addedAtMillis = System.currentTimeMillis(),
                     sizeBytes = total,
                     state = WorkoutUploadState.QUEUED,
+                    locationId = locationId,
+                    locationName = locationName,
                 )
                 try {
                     val entries = readEntries().filterNot { it.id == id } + entry
@@ -138,6 +140,12 @@ internal class WorkoutUploadQueue(context: Context) {
     suspend fun setState(id: String, state: WorkoutUploadState, message: String? = null) = mutex.withLock {
         withContext(Dispatchers.IO) {
             updateEntry(id) { it.copy(state = state, message = message) }
+        }
+    }
+
+    suspend fun setImportedWorkoutId(id: String, workoutId: Long) = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            updateEntry(id) { it.copy(importedWorkoutId = workoutId) }
         }
     }
 

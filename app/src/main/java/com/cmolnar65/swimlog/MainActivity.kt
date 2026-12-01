@@ -22,13 +22,14 @@ import android.widget.Spinner
 import android.widget.ArrayAdapter
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.ProgressBar
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.SystemBarStyle
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.view.WindowCompat
+import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.HealthConnectFeatures
@@ -49,6 +50,10 @@ import com.cmolnar65.swimlog.account.CalendarData
 import com.cmolnar65.swimlog.account.CalendarDateRange
 import com.cmolnar65.swimlog.account.CalendarDateRanges
 import com.cmolnar65.swimlog.account.CalendarResponseParser
+import com.cmolnar65.swimlog.account.GoalScreenLogic
+import com.cmolnar65.swimlog.account.SwimGoal
+import com.cmolnar65.swimlog.account.LocationResponseParser
+import com.cmolnar65.swimlog.account.SwimLocation
 import com.cmolnar65.swimlog.account.DashboardData
 import com.cmolnar65.swimlog.account.DashboardResponseParser
 import com.cmolnar65.swimlog.account.DashboardWorkout
@@ -93,6 +98,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var page: LinearLayout
     private lateinit var status: TextView
     private lateinit var workoutDetailBackCallback: OnBackPressedCallback
+    private lateinit var goalScreenBackCallback: OnBackPressedCallback
     private var currentTab = Tab.HOME
     private var dashboard: DashboardData? = null
     private var dashboardLoading = false
@@ -130,6 +136,16 @@ class MainActivity : ComponentActivity() {
     private var workoutDetailLoading = false
     private var workoutDetailError: String? = null
     private var workoutDetailRequestId = 0
+    private var workoutReturnTab = Tab.WORKOUTS
+    private var goals: List<SwimGoal>? = null
+    private var goalsLoading = false
+    private var goalsError: String? = null
+    private var goalsRequestId = 0
+    private var goalAddType: String? = null
+    private var goalCreateLoading = false
+    private var goalDraftValues: Map<String, String> = emptyMap()
+    private var goalDraftStart: LocalDate? = null
+    private var goalDraftEnd: LocalDate? = null
     private var updatingSettings = false
     private var syncAfterPermission = false
     private var routeConsentQueue: List<String> = emptyList()
@@ -140,6 +156,12 @@ class MainActivity : ComponentActivity() {
     private var uploadQueueLoadInProgress = false
     private var uploadQueueLoaded = false
     private var uploadQueueRequestId = 0
+    private var uploadLocations: List<SwimLocation> = emptyList()
+    private var uploadLocationsLoading = false
+    private var uploadLocationsLoaded = false
+    private var selectedUploadLocationId: Long? = null
+    private var selectedUploadLocationName: String? = null
+    private var uploadLocationsRequestId = 0
 
     private val workoutFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) queueWorkoutFile(uri)
@@ -182,12 +204,22 @@ class MainActivity : ComponentActivity() {
             override fun handleOnBackPressed() = closeWorkoutDetails()
         }
         onBackPressedDispatcher.addCallback(this, workoutDetailBackCallback)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.statusBarColor = NAVY
-        window.navigationBarColor = WHITE
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = true
+        goalScreenBackCallback = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                if (goalAddType != null) {
+                    goalAddType = null
+                    renderGoals()
+                } else showScreen(Tab.HOME)
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, goalScreenBackCallback)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(NAVY),
+            navigationBarStyle = SystemBarStyle.light(WHITE, WHITE),
+        )
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
         }
         showScreen(Tab.HOME)
         primeLocalCache()
@@ -213,6 +245,8 @@ class MainActivity : ComponentActivity() {
 
     private fun showScreen(tab: Tab) {
         currentTab = tab
+        goalScreenBackCallback.isEnabled = tab == Tab.GOALS
+        workoutDetailBackCallback.isEnabled = tab == Tab.WORKOUTS && selectedWorkout != null
         if (::workoutDetailBackCallback.isInitialized) {
             workoutDetailBackCallback.isEnabled = tab == Tab.WORKOUTS && selectedWorkout != null
         }
@@ -249,6 +283,7 @@ class MainActivity : ComponentActivity() {
             Tab.WORKOUTS -> renderWorkouts()
             Tab.SETTINGS -> renderSettings()
             Tab.UPLOAD -> renderUploadWorkout()
+            Tab.GOALS -> renderGoals()
         }
         updateRefreshIndicator()
         if (cachePrimed) refreshStaleScreenData()
@@ -284,6 +319,7 @@ class MainActivity : ComponentActivity() {
                 page.addView(summaryCard(info), cardParams())
                 page.addView(plannedCard(info.planned), cardParams())
                 page.addView(recentCard(info.recentWorkouts(showSwimOnlyRecentWorkouts()), info.units), cardParams())
+                page.addView(dashboardGoalsCard(info.units), cardParams())
             }
         }
         addStatus()
@@ -366,6 +402,374 @@ class MainActivity : ComponentActivity() {
         addStatus()
     }
 
+    private fun dashboardGoalsCard(units: DisplayUnits): View {
+        val tile = card()
+        tile.addView(sectionLabel("GOALS"))
+        val today = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+        val featured = goals?.let { GoalScreenLogic.featured(it, today) }.orEmpty()
+        when {
+            goalsLoading && goals == null -> tile.addView(body("Loading your goals…"))
+            goalsError != null && goals == null -> {
+                tile.addView(body("Goals could not be loaded."))
+                tile.addView(outlinedButton("Retry") { goalsError = null; loadGoals(force = true) })
+            }
+            featured.isEmpty() -> {
+                tile.addView(title("No current or completed goals"))
+                tile.addView(body("Tap to view goals or create your first goal."))
+            }
+            else -> featured.forEach { goal ->
+                val end = goal.endDate?.format(DateTimeFormatter.ofPattern("MMM d, yyyy")) ?: ""
+                tile.addView(title(goal.title))
+                tile.addView(body("${goal.progressLabel(units)} · ${if (goal.status == "achieved") "Completed ${goal.completionDate?.format(DateTimeFormatter.ofPattern("MMM d, yyyy")).orEmpty()}" else "Due $end"}"))
+                ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 100
+                    progress = goal.progressPercent.toInt()
+                    progressTintList = android.content.res.ColorStateList.valueOf(BLUE)
+                }.also { tile.addView(it, LinearLayout.LayoutParams(-1, dp(7)).apply { topMargin = dp(3); bottomMargin = dp(7) }) }
+            }
+        }
+        tile.addView(outlinedButton("View all goals") { openGoals() })
+        tile.isClickable = true
+        tile.isFocusable = true
+        tile.setOnClickListener { openGoals() }
+        if (goals == null && !goalsLoading && goalsError == null) loadGoals()
+        return tile
+    }
+
+    private fun openGoals() {
+        goalAddType = null
+        goalsError = null
+        showScreen(Tab.GOALS)
+    }
+
+    private fun renderGoals() {
+        page.removeAllViews()
+        page.addView(header("Goals"))
+        addFreshnessRow()
+        val type = goalAddType
+        if (type != null) {
+            renderGoalForm(type)
+            addStatus()
+            return
+        }
+        page.addView(actionButton("‹  Back to dashboard") { showScreen(Tab.HOME) }, cardParams())
+        val token = secretStore.token()
+        if (!secretStore.isAppToken()) {
+            page.addView(card().apply {
+                addView(title("Connect your Swim Log account"))
+                addView(body("Connect to view and manage your private swim goals."))
+                addView(actionButton("Connect Swim Log") { startAuthorization(incremental = false) })
+            }, cardParams())
+            addStatus()
+            return
+        }
+        val list = goals
+        when {
+            list == null && goalsLoading -> page.addView(card().apply { addView(title("Loading goals…")) }, cardParams())
+            list == null && goalsError != null -> page.addView(card().apply {
+                addView(title("Goals are unavailable"))
+                addView(body(goalsError.orEmpty()))
+                addView(actionButton("Retry") { goalsError = null; loadGoals(force = true) })
+            }, cardParams())
+            list == null -> page.addView(card().apply { addView(title("Loading goals…")) }, cardParams())
+            list.isEmpty() -> page.addView(card().apply {
+                addView(title("No goals yet"))
+                addView(body("Create a private goal and track progress from your Swim Log workouts."))
+            }, cardParams())
+            else -> {
+                val today = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+                GoalScreenLogic.displayOrder(list, today).forEach { goal -> page.addView(goalCard(goal, dashboard?.units ?: DisplayUnits()), cardParams()) }
+            }
+        }
+        val add = card()
+        add.addView(sectionLabel("ADD A GOAL"))
+        add.addView(body("Choose a goal type. Swim Log validates it against your account's workout and performance data."))
+        if ("goals:write" !in secretStore.appScopes()) {
+            add.addView(body("Goal creation is not enabled for this account token. Reconnect the account to request goal access."))
+        } else {
+            GoalScreenLogic.supportedTypes.chunked(2).forEach { pair ->
+                add.addView(horizontal {
+                    pair.forEach { goalType ->
+                        addView(outlinedButton(GoalScreenLogic.typeLabel(goalType)) { beginGoalForm(goalType) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+                    }
+                    if (pair.size == 1) addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+                })
+            }
+        }
+        page.addView(add, cardParams())
+        if (goals == null && !goalsLoading && goalsError == null) loadGoals()
+        addStatus()
+    }
+
+    private fun goalCard(goal: SwimGoal, units: DisplayUnits): View = card().apply {
+        addView(sectionLabel(GoalScreenLogic.typeLabel(goal.type).uppercase(Locale.getDefault())))
+        addView(title(goal.title))
+        val dateRange = listOfNotNull(goal.startDate, goal.endDate).distinct().joinToString(" – ") { it.format(DateTimeFormatter.ofPattern("MMM d, yyyy")) }
+        if (dateRange.isNotBlank()) addView(body(dateRange))
+        addView(body(goal.progressLabel(units)))
+        val statusLabel = when (goal.status) {
+            "achieved" -> "Completed${goal.completionDate?.let { " · ${it.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}" }.orEmpty()}"
+            "missed", "expired" -> "Missed"
+            else -> "${goal.progressPercent.toInt()}% complete · ${goal.status.replace('_', ' ').replaceFirstChar(Char::uppercase)}"
+        }
+        addView(body(statusLabel))
+        ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = goal.progressPercent.toInt()
+            progressTintList = android.content.res.ColorStateList.valueOf(BLUE)
+        }.also { addView(it, LinearLayout.LayoutParams(-1, dp(7)).apply { topMargin = dp(3); bottomMargin = dp(6) }) }
+        addView(actionButton("Delete goal") {
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Delete this goal?")
+                .setMessage("Goals with recorded achievements cannot be deleted. This action cannot be undone.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete") { _, _ -> deleteGoal(goal) }
+                .show()
+        })
+    }
+
+    private fun beginGoalForm(type: String) {
+        val today = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+        val monday = today.minusDays((today.dayOfWeek.value - 1).toLong())
+        goalDraftStart = if (type == "weekly_frequency") monday else today
+        goalDraftEnd = when (type) {
+            "monthly_distance" -> YearMonth.from(today).atEndOfMonth()
+            "weekly_frequency" -> monday.plusDays(6)
+            "single_performance", "pb_improvement" -> today.plusDays(90)
+            else -> today.plusDays(29)
+        }
+        goalAddType = type
+        goalDraftValues = emptyMap()
+        renderGoals()
+    }
+
+    private fun renderGoalForm(type: String) {
+        page.addView(actionButton("‹  Back to goals") { goalAddType = null; renderGoals() }, cardParams())
+        val form = card()
+        form.addView(sectionLabel("NEW GOAL"))
+        form.addView(title(GoalScreenLogic.typeLabel(type)))
+        form.addView(body("Progress is calculated from your private Swim Log workout records. Dates and goal rules are validated by Swim Log."))
+        val fields = linkedMapOf<String, EditText>()
+        goalTextField(form, fields, "title", "Title (optional)", "Give this goal a name", InputType.TYPE_CLASS_TEXT)
+        if (type in setOf("single_performance", "period_distance", "single_workout_distance", "monthly_distance", "pb_improvement", "single_workout_pb")) {
+            val unitSpinner = Spinner(this).apply {
+                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Meters (m)", "Yards (yd)"))
+                setSelection(if (goalDraftValues["course_unit"] == "yd" || (goalDraftValues["course_unit"] == null && dashboard?.units?.swimCourse == "yd")) 1 else 0)
+            }
+            form.addView(body("Swim course unit"))
+            form.addView(unitSpinner)
+            fields["course_unit"] = EditText(this).apply { tag = unitSpinner }
+        }
+        when (type) {
+            "single_performance" -> {
+                goalTextField(form, fields, "target_distance_value", "Race distance", "For example 50, 100, 200, 400", InputType.TYPE_CLASS_NUMBER)
+                goalTextField(form, fields, "target_pace", "Target pace", "M:SS.hh per length", InputType.TYPE_CLASS_TEXT)
+                addGoalEndDate(form, goalDraftEnd ?: LocalDate.now().plusDays(90))
+            }
+            "pb_improvement" -> {
+                goalTextField(form, fields, "target_distance_value", "Race distance", "For example 50, 100, 200, 400", InputType.TYPE_CLASS_NUMBER)
+                goalTextField(form, fields, "target_improvement_seconds", "Improvement target (seconds)", "For example 0.50", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
+                val stroke = Spinner(this).apply {
+                    adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Freestyle (FR)", "Breaststroke (BR)", "Backstroke (BACK)", "Butterfly (FLY)", "Mixed (MIXED)"))
+                    setSelection(listOf("FR", "BR", "BACK", "FLY", "MIXED").indexOf(goalDraftValues["stroke"]).coerceAtLeast(0))
+                }
+                form.addView(body("Stroke")); form.addView(stroke)
+                fields["stroke"] = EditText(this).apply { tag = stroke }
+                addGoalEndDate(form, goalDraftEnd ?: LocalDate.now().plusDays(90))
+            }
+            "period_distance", "single_workout_distance", "single_workout_pb", "monthly_distance" -> {
+                goalTextField(form, fields, "target_distance", "Target distance", "Distance in the selected course unit", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL)
+                if (type == "single_workout_distance" || type == "single_workout_pb") goalTextField(form, fields, "target_duration", "Optional maximum time", "H:MM:SS", InputType.TYPE_CLASS_TEXT)
+                if (type == "monthly_distance") {
+                    goalTextField(form, fields, "start_month", "First month", "YYYY-MM", InputType.TYPE_CLASS_TEXT).setText(goalDraftValues["start_month"] ?: GoalScreenLogic.currentMonthString(goalDraftStart ?: LocalDate.now()))
+                    goalTextField(form, fields, "end_month", "Last month", "YYYY-MM", InputType.TYPE_CLASS_TEXT).setText(goalDraftValues["end_month"] ?: GoalScreenLogic.currentMonthString(goalDraftEnd ?: LocalDate.now()))
+                } else addGoalDateRange(form)
+            }
+            "weekly_frequency" -> {
+                goalTextField(form, fields, "frequency_per_week", "Swims per week", "1 to 14", InputType.TYPE_CLASS_NUMBER)
+                addGoalDateRange(form, weeklyBoundaries = true)
+            }
+            "period_duration", "single_duration" -> {
+                goalTextField(form, fields, "target_duration", "Target swim time", "H:MM:SS", InputType.TYPE_CLASS_TEXT)
+                addGoalDateRange(form)
+            }
+            "period_count" -> {
+                goalTextField(form, fields, "target_count", "Number of swim workouts", "For example 12", InputType.TYPE_CLASS_NUMBER)
+                addGoalDateRange(form)
+            }
+        }
+        val save = actionButton(if (goalCreateLoading) "Saving goal…" else "Save goal") {}
+        save.setOnClickListener {
+            if (!goalCreateLoading) {
+                try {
+                    unitFieldValue(fields)?.let { fields["course_unit"] = inputValue(it) }
+                    strokeFieldValue(fields)?.let { fields["stroke"] = inputValue(it) }
+                    val values = fields.mapValues { inputValue(it.value) }.toMutableMap()
+                    values["start_date"] = goalDraftStart?.toString().orEmpty()
+                    values["end_date"] = goalDraftEnd?.toString().orEmpty()
+                    val payload = GoalScreenLogic.createPayload(type, values)
+                    goalDraftValues = values
+                    goalCreateLoading = true
+                    statusText = "Saving your goal…"
+                    save.text = "Saving goal…"
+                    save.isEnabled = false
+                    createGoal(payload)
+                } catch (failure: IllegalArgumentException) {
+                    statusText = failure.message ?: "Check the goal details and try again."
+                    addStatus()
+                }
+            }
+        }
+        save.isEnabled = "goals:write" in secretStore.appScopes()
+        form.addView(save)
+        if ("goals:write" !in secretStore.appScopes()) form.addView(body("Goal write access is not included in this account connection."))
+        page.addView(form, cardParams())
+    }
+
+    private fun goalTextField(container: LinearLayout, fields: MutableMap<String, EditText>, key: String, label: String, hint: String, inputType: Int): EditText {
+        container.addView(body(label))
+        val input = EditText(this).apply {
+            this.hint = hint
+            this.inputType = inputType
+            textSize = 15f
+            setSingleLine(true)
+            goalDraftValues[key]?.let { setText(it) }
+        }
+        container.addView(input)
+        fields[key] = input
+        return input
+    }
+
+    private fun addGoalEndDate(container: LinearLayout, initial: LocalDate) {
+        goalDraftEnd = initial
+        val button = outlinedButton("Due ${initial.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}") {}
+        button.setOnClickListener {
+            val date = goalDraftEnd ?: initial
+            DatePickerDialog(this, { _, year, month, day ->
+                goalDraftEnd = LocalDate.of(year, month + 1, day)
+                (button as TextView).text = "Due ${goalDraftEnd!!.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}"
+            }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+        }
+        container.addView(body("Due date")); container.addView(button)
+    }
+
+    private fun addGoalDateRange(container: LinearLayout, weeklyBoundaries: Boolean = false) {
+        var startButton: TextView? = null
+        var endButton: TextView? = null
+        fun update() {
+            startButton?.text = "From ${goalDraftStart?.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}"
+            endButton?.text = "Through ${goalDraftEnd?.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}"
+        }
+        fun chooseDate(isStart: Boolean) {
+            val date = if (isStart) goalDraftStart ?: LocalDate.now() else goalDraftEnd ?: LocalDate.now()
+            DatePickerDialog(this, { _, year, month, day ->
+                val chosen = LocalDate.of(year, month + 1, day)
+                if (isStart) {
+                    goalDraftStart = if (weeklyBoundaries) chosen.minusDays((chosen.dayOfWeek.value - 1).toLong()) else chosen
+                    if (goalDraftEnd == null || goalDraftEnd!! < goalDraftStart) goalDraftEnd = goalDraftStart!!.plusDays(if (weeklyBoundaries) 6 else 29)
+                } else {
+                    goalDraftEnd = if (weeklyBoundaries) chosen.plusDays((7 - chosen.dayOfWeek.value).toLong()) else chosen
+                }
+                update()
+            }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+        }
+        startButton = outlinedButton("From ${goalDraftStart?.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}") { chooseDate(true) } as TextView
+        endButton = outlinedButton("Through ${goalDraftEnd?.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}") { chooseDate(false) } as TextView
+        container.addView(body(if (weeklyBoundaries) "Complete Monday–Sunday weeks" else "Date range"))
+        container.addView(startButton)
+        container.addView(endButton)
+    }
+
+    private fun inputValue(input: EditText): String = input.text?.toString()?.trim().orEmpty()
+
+    private fun unitFieldValue(fields: Map<String, EditText>): String? {
+        val spinner = fields["course_unit"]?.tag as? Spinner ?: return null
+        return if (spinner.selectedItemPosition == 1) "yd" else "m"
+    }
+
+    private fun strokeFieldValue(fields: Map<String, EditText>): String? {
+        val spinner = fields["stroke"]?.tag as? Spinner ?: return null
+        return listOf("FR", "BR", "BACK", "FLY", "MIXED").getOrNull(spinner.selectedItemPosition)
+    }
+
+    private fun loadGoals(force: Boolean = false) {
+        if (goalsLoading || (!force && goals != null) || !secretStore.isAppToken()) return
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val requestId = ++goalsRequestId
+        goalsLoading = true
+        goalsError = null
+        lifecycleScope.launch {
+            try {
+                val result = GoalScreenLogic.parse(appApi.get(site, token, "goals"))
+                if (requestId != goalsRequestId || !isCurrentConnection(site, token)) return@launch
+                goals = result
+            } catch (_: AppApiNetworkException) {
+                if (requestId == goalsRequestId) goalsError = "Check your connection, then retry."
+            } catch (failure: AppApiRequestException) {
+                if (requestId == goalsRequestId) goalsError = if (failure.status == 403) "Swim Log denied access to your goals." else "Goals could not be loaded. Try again."
+            } catch (_: Exception) {
+                if (requestId == goalsRequestId) goalsError = "Goals could not be loaded. Try again."
+            } finally {
+                if (requestId == goalsRequestId) {
+                    goalsLoading = false
+                    if (currentTab == Tab.GOALS) renderGoals() else if (currentTab == Tab.HOME) renderDashboard()
+                }
+            }
+        }
+    }
+
+    private fun createGoal(payload: String) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        lifecycleScope.launch {
+            try {
+                appApi.postJson(site, token, "goals", payload)
+                goals = null
+                goalAddType = null
+                goalCreateLoading = false
+                goalDraftValues = emptyMap()
+                statusText = "Goal saved."
+                loadGoals(force = true)
+                renderGoals()
+            } catch (failure: AppApiRequestException) {
+                goalCreateLoading = false
+                statusText = if (failure.status == 403) "Goal creation access is not enabled for this account." else if (failure.status == 400) "Swim Log rejected these goal details. Check each value and try again." else "The goal could not be saved. Try again."
+                renderGoals()
+            } catch (_: AppApiNetworkException) {
+                goalCreateLoading = false
+                goals = null
+                goalAddType = null
+                statusText = "Connection lost while saving. Refreshing goals to check whether it was saved."
+                loadGoals(force = true)
+                renderGoals()
+            } catch (_: Exception) {
+                goalCreateLoading = false
+                statusText = "The goal could not be saved. Refresh your goals before trying again."
+                renderGoals()
+            }
+        }
+    }
+
+    private fun deleteGoal(goal: SwimGoal) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        lifecycleScope.launch {
+            try {
+                appApi.delete(site, token, "goals/${goal.id}")
+                goals = null
+                statusText = "Goal deleted."
+                loadGoals(force = true)
+            } catch (failure: AppApiRequestException) {
+                statusText = if (failure.status == 409) "This goal has recorded achievement history and cannot be deleted." else "The goal could not be deleted. Try again."
+            } catch (_: Exception) {
+                statusText = "Could not reach Swim Log. Check your connection and retry."
+            } finally {
+                if (currentTab == Tab.GOALS) renderGoals()
+            }
+        }
+    }
+
     private fun renderUploadWorkout() {
         page.removeAllViews()
         page.addView(header("Upload Workout"))
@@ -383,6 +787,25 @@ class MainActivity : ComponentActivity() {
         upload.addView(sectionLabel("WORKOUT FILE"))
         upload.addView(title("Upload a workout to Swim Log"))
         upload.addView(body("Choose a FIT, CSV, GPX, TCX, ZIP, or GZ file up to 10 MB. Files are encrypted on this device while queued and upload when a network connection is available."))
+        upload.addView(body("Workout location (optional)"))
+        val locationNames = listOf("No location") + uploadLocations.map { it.name }
+        val locationPicker = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, locationNames)
+            setSelection(uploadLocations.indexOfFirst { it.id == selectedUploadLocationId }.let { if (it < 0) 0 else it + 1 })
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val location = uploadLocations.getOrNull(position - 1)
+                    selectedUploadLocationId = location?.id
+                    selectedUploadLocationName = location?.name
+                }
+            }
+        }
+        upload.addView(locationPicker)
+        upload.addView(outlinedButton(if (uploadLocationsLoading) "Loading locations…" else "New Location") { showNewLocationDialog() }.apply {
+            isEnabled = "workouts:write" in secretStore.appScopes() && !uploadLocationsLoading
+        })
+        if (uploadLocations.isEmpty() && !uploadLocationsLoading) upload.addView(body("No saved locations yet. Add a location or continue without one."))
         if ("workouts:write" !in secretStore.appScopes()) {
             upload.addView(body("This account connection does not currently allow workout uploads. Reconnect the Swim Log account after enabling workout write access."))
         }
@@ -405,6 +828,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         page.addView(queueCard, cardParams())
+        if (secretStore.isAppToken() && !uploadLocationsLoading && !uploadLocationsLoaded) loadUploadLocations()
         loadWorkoutUploadQueue()
         addStatus()
     }
@@ -412,6 +836,7 @@ class MainActivity : ComponentActivity() {
     private fun renderUploadQueueEntry(item: QueuedWorkoutFile, container: LinearLayout) {
         container.addView(title(item.fileName))
         container.addView(body("${formatFileSize(item.sizeBytes)} · ${uploadStateLabel(item)}"))
+        item.locationName?.let { container.addView(body("Location: $it")) }
         item.message?.let { container.addView(body(it)) }
         container.addView(horizontal {
             if (item.state == WorkoutUploadState.FAILED) {
@@ -444,7 +869,7 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             try {
-                val item = workoutUploadQueue.add(uri, accountKey)
+                val item = workoutUploadQueue.add(uri, accountKey, selectedUploadLocationId, selectedUploadLocationName)
                 statusText = if (isNetworkConnected()) "${item.fileName} is queued for upload." else "${item.fileName} is saved securely and will upload when a network is available."
                 WorkoutUploadWorker.enqueue(applicationContext)
                 refreshWorkoutUploadQueue()
@@ -454,6 +879,98 @@ class MainActivity : ComponentActivity() {
                 refreshCurrentScreen()
             } catch (_: Exception) {
                 statusText = "The selected file could not be added to the secure upload queue."
+                refreshCurrentScreen()
+            }
+        }
+    }
+
+    private fun loadUploadLocations(force: Boolean = false, selectName: String? = null) {
+        if (uploadLocationsLoading || (!force && uploadLocationsLoaded) || !secretStore.isAppToken()) return
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val requestId = ++uploadLocationsRequestId
+        uploadLocationsLoading = true
+        lifecycleScope.launch {
+            try {
+                val result = LocationResponseParser.parse(appApi.get(site, token, "locations"))
+                if (requestId != uploadLocationsRequestId || !isCurrentConnection(site, token)) return@launch
+                uploadLocations = result
+                uploadLocationsLoaded = true
+                val selected = result.firstOrNull { it.id == selectedUploadLocationId } ?: result.firstOrNull { it.name == selectName }
+                selectedUploadLocationId = selected?.id
+                selectedUploadLocationName = selected?.name
+            } catch (_: Exception) {
+                if (requestId == uploadLocationsRequestId) {
+                    uploadLocationsLoaded = true
+                    statusText = "Saved locations could not be loaded. You can still upload without a location."
+                }
+            } finally {
+                if (requestId == uploadLocationsRequestId) {
+                    uploadLocationsLoading = false
+                    if (currentTab == Tab.UPLOAD) renderUploadWorkout()
+                }
+            }
+        }
+    }
+
+    private fun showNewLocationDialog() {
+        val name = EditText(this).apply { hint = "Location name"; inputType = InputType.TYPE_CLASS_TEXT; setSingleLine(true) }
+        val length = EditText(this).apply { hint = "Pool length (optional)"; inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL; setSingleLine(true) }
+        val unit = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Meters (m)", "Yards (yd)"))
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(8), dp(24), 0)
+            addView(name)
+            addView(body("Pool length"))
+            addView(length)
+            addView(unit)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("New Location")
+            .setView(content)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val locationName = name.text?.toString()?.trim().orEmpty()
+                val poolLength = length.text?.toString()?.trim().orEmpty()
+                if (locationName.isBlank()) {
+                    name.error = "Enter a location name."
+                    return@setOnClickListener
+                }
+                if (poolLength.isNotBlank() && (poolLength.toDoubleOrNull() == null || poolLength.toDouble() <= 0)) {
+                    length.error = "Enter a pool length greater than zero."
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                createLocation(locationName, poolLength.takeIf(String::isNotBlank), if (unit.selectedItemPosition == 1) "yd" else "m")
+            }
+        }
+        dialog.show()
+    }
+
+    private fun createLocation(name: String, poolLength: String?, poolUnit: String) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val payload = LocationResponseParser.createPayload(name, poolLength, poolUnit)
+        statusText = "Saving location…"
+        lifecycleScope.launch {
+            try {
+                val response = appApi.postJson(site, token, "locations", payload)
+                val created = LocationResponseParser.parseCreated(response)
+                selectedUploadLocationId = created?.id
+                selectedUploadLocationName = created?.name ?: name
+                statusText = "Location saved."
+                loadUploadLocations(force = true, selectName = created?.name ?: name)
+            } catch (failure: AppApiRequestException) {
+                statusText = if (failure.status == 403) "Location creation access is not enabled for this account." else if (failure.status == 400) "Swim Log could not save this location. Check the name and pool length." else "The location could not be saved. Try again."
+                refreshCurrentScreen()
+            } catch (_: Exception) {
+                statusText = "Connection lost while saving; refreshing locations to check whether it was added."
+                loadUploadLocations(force = true, selectName = name)
                 refreshCurrentScreen()
             }
         }
@@ -833,12 +1350,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openWorkoutDetails(workout: DashboardWorkout) {
+        workoutReturnTab = currentTab
         selectedWorkout = workout
-        workoutDetailBackCallback.isEnabled = currentTab == Tab.WORKOUTS
         workoutDetailSections = null
         workoutDetailError = null
         workoutDetailLoading = false
-        renderWorkouts()
+        currentTab = Tab.WORKOUTS
+        workoutDetailBackCallback.isEnabled = true
+        showScreen(Tab.WORKOUTS)
         loadWorkoutDetails(workout.id)
     }
 
@@ -849,7 +1368,7 @@ class MainActivity : ComponentActivity() {
         workoutDetailError = null
         workoutDetailLoading = false
         workoutDetailBackCallback.isEnabled = false
-        renderWorkouts()
+        showScreen(workoutReturnTab)
     }
 
     private fun renderWorkoutDetails(workout: DashboardWorkout, units: DisplayUnits) {
@@ -878,9 +1397,40 @@ class MainActivity : ComponentActivity() {
                 page.addView(card().apply {
                     addView(sectionLabel(section.title.uppercase(Locale.getDefault())))
                     section.rows.forEach { addView(body(it)) }
+                    section.tiles.forEach { tile -> addView(workoutDetailTile(tile), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(5) }) }
                 }, cardParams())
             }
         }
+    }
+
+    private fun workoutDetailTile(tile: com.cmolnar65.swimlog.account.WorkoutDetailTile): View {
+        val tileCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                setColor(if (tile.isRest) PALE else WHITE)
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), BORDER)
+            }
+            isClickable = true
+            isFocusable = true
+        }
+        val detailRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        tileCard.addView(horizontal {
+            addView(TextView(this@MainActivity).apply {
+                text = tile.title
+                textSize = 14f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (tile.isRest) MUTED else NAVY)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(TextView(this@MainActivity).apply { text = tile.summary; textSize = 13f; setTextColor(TEXT); gravity = Gravity.END })
+        })
+        tile.details.forEach { detailRows.addView(body(it)) }
+        if (tile.details.isNotEmpty()) tileCard.addView(detailRows)
+        tileCard.setOnClickListener {
+            if (tile.details.isNotEmpty()) detailRows.visibility = if (detailRows.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+        return tileCard
     }
 
     private fun loadWorkoutPage(pageNumber: Int, force: Boolean = false) {
@@ -975,7 +1525,8 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 val raw = appApi.get(site, token, "workouts/$workoutId")
-                val sections = WorkoutDetailParser.parse(raw)
+                val units = dashboard?.units ?: DisplayUnits()
+                val sections = WorkoutDetailParser.parse(raw, UnitFormatter.workoutUnit(selectedWorkout?.type, units), units.showSecondary)
                 if (requestId != workoutDetailRequestId || !isCurrentConnection(site, token)) return@launch
                 if (sections.isEmpty()) workoutDetailError = "No additional details are available for this workout."
                 else workoutDetailSections = sections
@@ -1308,6 +1859,10 @@ class MainActivity : ComponentActivity() {
                 }
                 addView(details, LinearLayout.LayoutParams(0, -2, 1f))
                 addView(TextView(this@MainActivity).apply { text = distance; textSize = 14f; setTextColor(NAVY); gravity = Gravity.CENTER_VERTICAL })
+            }.apply {
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { openWorkoutDetails(workout) }
             })
         }
     }
@@ -1531,7 +2086,8 @@ class MainActivity : ComponentActivity() {
     private fun updateRefreshIndicator() {
         swipeRefreshLayout?.isRefreshing = dashboardLoading ||
             (currentTab == Tab.CALENDAR && calendarLoadingRange != null) ||
-            (currentTab == Tab.WORKOUTS && workoutListLoading)
+            (currentTab == Tab.WORKOUTS && workoutListLoading) ||
+            (currentTab == Tab.GOALS && goalsLoading)
     }
 
     private fun refreshCurrentScreen() {
@@ -1545,6 +2101,7 @@ class MainActivity : ComponentActivity() {
             Tab.WORKOUTS -> renderWorkouts()
             Tab.SETTINGS -> renderSettings()
             Tab.UPLOAD -> renderUploadWorkout()
+            Tab.GOALS -> renderGoals()
         }
     }
 
@@ -1593,6 +2150,7 @@ class MainActivity : ComponentActivity() {
             loadCalendar(CalendarDateRanges.visible(date, calendarMonthMode, configuredWeekStart))
         }
         if (currentTab == Tab.WORKOUTS && dashboard != null) loadWorkoutPage(1)
+        if (currentTab == Tab.GOALS) loadGoals(force = true)
     }
 
     private fun refreshVisibleData() {
@@ -1607,6 +2165,7 @@ class MainActivity : ComponentActivity() {
             loadCalendar(CalendarDateRanges.visible(date, calendarMonthMode, configuredWeekStart), force = true)
         }
         if (currentTab == Tab.WORKOUTS && dashboard != null) loadWorkoutPage(1, force = true)
+        if (currentTab == Tab.GOALS) loadGoals(force = true)
         loadDashboard(force = true)
         renderCurrentTab()
         updateRefreshIndicator()
@@ -1880,6 +2439,17 @@ class MainActivity : ComponentActivity() {
                             workoutDetailSections = null
                             workoutDetailError = null
                             workoutDetailLoading = false
+                            goalsRequestId++
+                            goals = null
+                            goalsLoading = false
+                            goalsError = null
+                            goalAddType = null
+                            uploadLocationsRequestId++
+                            uploadLocations = emptyList()
+                            uploadLocationsLoading = false
+                            uploadLocationsLoaded = false
+                            selectedUploadLocationId = null
+                            selectedUploadLocationName = null
                             landActivitiesAvailable = false
                         }
                         secretStore.saveAppToken(grant.token, grant.scopes)
@@ -1891,7 +2461,7 @@ class MainActivity : ComponentActivity() {
                             statusText = "Swim Log account connected. Health Connect sync remains off until you enable it."
                         }
                         refreshCurrentScreen()
-                        if (currentTab == Tab.HOME || currentTab == Tab.CALENDAR || currentTab == Tab.WORKOUTS || currentTab == Tab.SETTINGS) loadDashboard()
+                        if (currentTab == Tab.HOME || currentTab == Tab.CALENDAR || currentTab == Tab.WORKOUTS || currentTab == Tab.SETTINGS || currentTab == Tab.GOALS) loadDashboard()
                     } catch (_: AppApiNetworkException) {
                         statusText = "Could not reach Swim Log securely. Your saved connection was kept. Try again."
                         refreshCurrentScreen()
@@ -1961,6 +2531,17 @@ class MainActivity : ComponentActivity() {
         workoutDetailSections = null
         workoutDetailError = null
         workoutDetailLoading = false
+        goalsRequestId++
+        goals = null
+        goalsLoading = false
+        goalsError = null
+        goalAddType = null
+        uploadLocationsRequestId++
+        uploadLocations = emptyList()
+        uploadLocationsLoading = false
+        uploadLocationsLoaded = false
+        selectedUploadLocationId = null
+        selectedUploadLocationName = null
         refreshFailed = false
         lifecycleScope.launch { runCatching { serverCache.clearAll() } }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(HC_ENABLED, false).putBoolean(HC_BACKGROUND, false).apply()
@@ -2158,7 +2739,7 @@ class MainActivity : ComponentActivity() {
         else -> value
     }
 
-    private enum class Tab { HOME, CALENDAR, WORKOUTS, SETTINGS, UPLOAD }
+    private enum class Tab { HOME, CALENDAR, WORKOUTS, SETTINGS, UPLOAD, GOALS }
     companion object {
         private const val PROVIDER_PACKAGE = "com.google.android.apps.healthdata"
         private const val PREFS = "client_settings"

@@ -25,7 +25,8 @@ internal sealed class AppAuthorizationCallback {
     object Invalid : AppAuthorizationCallback()
 }
 internal data class AppTokenGrant(val token: String, val scopes: Set<String>)
-internal enum class WorkoutFileUploadResult { IMPORTED, DUPLICATE, REVIEW_REQUIRED }
+internal enum class WorkoutFileUploadStatus { IMPORTED, DUPLICATE, REVIEW_REQUIRED }
+internal data class WorkoutFileUploadResult(val status: WorkoutFileUploadStatus, val workoutId: Long? = null)
 
 internal object AppApiAuthorizationProtocol {
     const val CLIENT_ID = "swimlog_android_api"
@@ -103,6 +104,15 @@ internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.
     suspend fun patchPreferences(site: String, token: String, json: String): String =
         request(site, "/wp-json/swimlog/v1/me/preferences", "PATCH", json, token)
 
+    suspend fun postJson(site: String, token: String, route: String, json: String): String =
+        request(site, "/wp-json/swimlog/v1/${route.trimStart('/')}", "POST", json, token)
+
+    suspend fun patchJson(site: String, token: String, route: String, json: String): String =
+        request(site, "/wp-json/swimlog/v1/${route.trimStart('/')}", "PATCH", json, token)
+
+    suspend fun delete(site: String, token: String, route: String): String =
+        request(site, "/wp-json/swimlog/v1/${route.trimStart('/')}", "DELETE", null, token)
+
     suspend fun revokeHealthConnect(site: String, token: String): String =
         request(site, "/wp-json/swimlog/v1/me/health-connect-access", "DELETE", null, token)
 
@@ -153,12 +163,12 @@ internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.
             val response = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val root = runCatching { Json { ignoreUnknownKeys = true }.parseToJsonElement(response).jsonObject }.getOrNull()
                 ?: throw AppApiRequestException(httpStatus)
-            val result = root["status"]?.toString()?.trim('"')
-                ?: root["data"]?.let { data -> runCatching { data.jsonObject["status"]?.toString()?.trim('"') }.getOrNull() }
+            val data = root["data"]?.let { runCatching { it.jsonObject }.getOrNull() } ?: root
+            val result = data["status"]?.toString()?.trim('"')
             when (result) {
-                "imported" -> WorkoutFileUploadResult.IMPORTED
-                "duplicate" -> WorkoutFileUploadResult.DUPLICATE
-                "review_required" -> WorkoutFileUploadResult.REVIEW_REQUIRED
+                "imported" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.IMPORTED, data["workout_id"]?.toString()?.toLongOrNull())
+                "duplicate" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.DUPLICATE)
+                "review_required" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.REVIEW_REQUIRED)
                 else -> throw AppApiRequestException(httpStatus)
             }
         } catch (failure: AppApiRequestException) {

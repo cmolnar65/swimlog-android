@@ -46,4 +46,7 @@ internal data class QueuedWorkoutFile(
     val sizeBytes: Long,
     val state: WorkoutUploadState,
     val message: String? = null,
+    val locationId: Long? = null,
+    val locationName: String? = null,
+    val importedWorkoutId: Long? = null,
 )

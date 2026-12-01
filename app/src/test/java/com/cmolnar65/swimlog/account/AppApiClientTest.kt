@@ -62,7 +62,7 @@ class AppApiClientTest {
         )
 
         val body = fake.body.toString(Charsets.ISO_8859_1.name())
-        assertEquals(WorkoutFileUploadResult.DUPLICATE, result)
+        assertEquals(WorkoutFileUploadResult(WorkoutFileUploadStatus.DUPLICATE), result)
         assertEquals("POST", fake.requestMethod)
         assertEquals("Bearer $token", fake.getRequestProperty("Authorization"))
         assertTrue(fake.url.toString().endsWith("/workouts/import"))
@@ -71,6 +71,18 @@ class AppApiClientTest {
         assertTrue(body.contains("zip-v1"))
         assertFalse(body.contains(token))
         assertTrue(fake.disconnected)
+    }
+
+    @Test fun workoutImportReturnsOwnerWorkoutIdWithoutReturningFilePayload() = runBlocking {
+        val fake = RecordingConnection(
+            URL("https://swim.example.org/wp-json/swimlog/v1/workouts/import"),
+            """{"status":"imported","workout_id":321,"source":"fit"}""",
+        )
+        val result = AppApiClient { fake }.uploadWorkoutFile(
+            "https://swim.example.org", "slapi_token", "session.fit", 3,
+            ByteArrayInputStream("fit".toByteArray(Charsets.UTF_8)),
+        )
+        assertEquals(WorkoutFileUploadResult(WorkoutFileUploadStatus.IMPORTED, 321), result)
     }
 
     private class RecordingConnection(url: URL, private val response: String) : HttpURLConnection(url) {

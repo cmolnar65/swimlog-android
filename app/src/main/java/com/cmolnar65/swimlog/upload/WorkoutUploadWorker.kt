@@ -11,7 +11,7 @@ import androidx.work.WorkerParameters
 import com.cmolnar65.swimlog.account.AppApiClient
 import com.cmolnar65.swimlog.account.AppApiNetworkException
 import com.cmolnar65.swimlog.account.AppApiRequestException
-import com.cmolnar65.swimlog.account.WorkoutFileUploadResult
+import com.cmolnar65.swimlog.account.WorkoutFileUploadStatus
 import com.cmolnar65.swimlog.security.SecretStore
 
 class WorkoutUploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
@@ -28,22 +28,47 @@ class WorkoutUploadWorker(context: Context, params: WorkerParameters) : Coroutin
                 val item = queue.nextQueued(accountKey) ?: break
                 queue.setState(item.id, WorkoutUploadState.UPLOADING)
                 try {
-                    val outcome = AppApiClient().uploadWorkoutFile(
+                    val client = AppApiClient()
+                    val alreadyImportedId = item.importedWorkoutId
+                    val outcome = if (alreadyImportedId != null) null else client.uploadWorkoutFile(
                         site = site,
                         token = token,
                         fileName = item.fileName,
                         sizeBytes = item.sizeBytes,
                         input = queue.openDecrypted(item.id),
                     )
-                    val state = when (outcome) {
-                        WorkoutFileUploadResult.IMPORTED -> WorkoutUploadState.IMPORTED
-                        WorkoutFileUploadResult.DUPLICATE -> WorkoutUploadState.DUPLICATE
-                        WorkoutFileUploadResult.REVIEW_REQUIRED -> WorkoutUploadState.REVIEW_REQUIRED
+                    val importedId = outcome?.workoutId ?: alreadyImportedId
+                    if ((outcome?.status == WorkoutFileUploadStatus.IMPORTED || alreadyImportedId != null) && importedId != null && item.locationId != null) {
+                        if (alreadyImportedId == null) queue.setImportedWorkoutId(item.id, importedId)
+                        try {
+                            client.patchJson(site, token, "workouts/$importedId", "{\"location_id\":${item.locationId}}")
+                        } catch (network: AppApiNetworkException) {
+                            queue.setState(item.id, WorkoutUploadState.QUEUED, "Workout imported; waiting to save its selected location.")
+                            return Result.retry()
+                        } catch (request: AppApiRequestException) {
+                            if (request.status == null || request.status == 408 || request.status == 429 || request.status >= 500) {
+                                queue.setState(item.id, WorkoutUploadState.QUEUED, "Workout imported; waiting to save its selected location.")
+                                return Result.retry()
+                            }
+                            queue.finish(item.id, WorkoutUploadState.IMPORTED, "Imported, but Swim Log could not assign the selected location. Edit the workout in Swim Log to add it.")
+                            continue
+                        }
+                    }
+                    val state = when (outcome?.status) {
+                        WorkoutFileUploadStatus.IMPORTED -> WorkoutUploadState.IMPORTED
+                        WorkoutFileUploadStatus.DUPLICATE -> WorkoutUploadState.DUPLICATE
+                        WorkoutFileUploadStatus.REVIEW_REQUIRED -> WorkoutUploadState.REVIEW_REQUIRED
+                        null -> WorkoutUploadState.IMPORTED
                     }
                     val message = when (state) {
-                        WorkoutUploadState.IMPORTED -> "Imported to Swim Log."
-                        WorkoutUploadState.DUPLICATE -> "This workout was already imported."
-                        WorkoutUploadState.REVIEW_REQUIRED -> "Uploaded; it is waiting for review in Swim Log."
+                        WorkoutUploadState.IMPORTED -> when {
+                            item.locationId == null -> "Imported to Swim Log."
+                            importedId == null -> "Imported, but the selected location was not assigned. Edit the workout in Swim Log to add it."
+                            else -> item.locationName?.let { "Imported to Swim Log at $it." } ?: "Imported to Swim Log."
+                        }
+                        WorkoutUploadState.DUPLICATE -> if (item.locationId != null) "This workout was already imported; the selected location was not applied to the existing record." else "This workout was already imported."
+                        WorkoutUploadState.REVIEW_REQUIRED -> item.locationName?.let { "Uploaded for review; location $it will need to be added after review." }
+                            ?: "Uploaded; it is waiting for review in Swim Log."
                         else -> null
                     }
                     queue.finish(item.id, state, message)

@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -40,7 +41,8 @@ internal data class WorkoutPage(
     val total: Int?,
 )
 
-internal data class WorkoutDetailSection(val title: String, val rows: List<String>)
+internal data class WorkoutDetailTile(val title: String, val summary: String, val details: List<String>, val isRest: Boolean = false)
+internal data class WorkoutDetailSection(val title: String, val rows: List<String>, val tiles: List<WorkoutDetailTile> = emptyList())
 
 internal object WorkoutScreenLogic {
     val activityTypes = listOf(
@@ -86,7 +88,7 @@ internal object WorkoutDetailParser {
     private val json = Json { ignoreUnknownKeys = true }
     private val hiddenKeys = setOf("id", "owner_id", "swimmer_id", "user_id", "source_id", "health_connect_id")
 
-    fun parse(raw: String): List<WorkoutDetailSection> {
+    fun parse(raw: String, distanceUnit: String = "m", showSecondary: Boolean = false): List<WorkoutDetailSection> {
         val root = runCatching { json.parseToJsonElement(raw) }.getOrNull() ?: return emptyList()
         val envelope = root.objectOrNull()?.get("data")?.objectOrNull() ?: root.objectOrNull() ?: return emptyList()
         val sections = mutableListOf<WorkoutDetailSection>()
@@ -99,8 +101,11 @@ internal object WorkoutDetailParser {
         envelope.forEach { (key, value) ->
             if (value is JsonArray || key in setOf("analytics", "heart_rate_zones")) {
                 val rows = mutableListOf<String>()
-                appendRows(value, rows)
-                if (rows.isNotEmpty()) sections += WorkoutDetailSection(label(key), rows)
+                val tiles = if (key == "lengths" || key == "laps") parseIntervalTiles(value, key, distanceUnit, showSecondary) else emptyList()
+                if (tiles.isEmpty()) appendRows(value, rows)
+                if (rows.isNotEmpty() || tiles.isNotEmpty()) sections += WorkoutDetailSection(
+                    if (key == "lengths") "Lengths, sets & rest" else if (key == "laps") "Intervals" else label(key), rows, tiles,
+                )
             }
         }
         if (sections.isEmpty()) {
@@ -133,6 +138,59 @@ internal object WorkoutDetailParser {
 
     private fun JsonElement.objectOrNull(): JsonObject? = runCatching { jsonObject }.getOrNull()
     private fun JsonElement.jsonPrimitiveOrNull() = runCatching { jsonPrimitive }.getOrNull()
+
+    private fun parseIntervalTiles(value: JsonElement, key: String, distanceUnit: String, showSecondary: Boolean): List<WorkoutDetailTile> =
+        (runCatching { value.jsonArray }.getOrNull() ?: return emptyList()).mapIndexedNotNull { index, element ->
+            val row = element.objectOrNull() ?: return@mapIndexedNotNull null
+            val rest = row.string("length_type")?.equals("rest", ignoreCase = true) == true
+            val sequence = row.int("sequence_no") ?: index + 1
+            val distance = row.number("distance_m")
+            val elapsed = row.number("elapsed_time_ms")?.toLong() ?: row.number("time_ms")?.toLong()
+            val stroke = row.string("stroke")?.takeIf { it.isNotBlank() && !it.equals("UNKNOWN", true) }
+            val summary = buildList {
+                distance?.let { add(UnitFormatter.swim(it, distanceUnit, showSecondary)) }
+                stroke?.let { add(strokeLabel(it)) }
+                elapsed?.let { add(formatTime(it)) }
+                if (isEmpty()) add(if (rest) "Rest" else "Details available")
+            }.joinToString(" · ")
+            val details = buildList {
+                row.number("stroke_count")?.toInt()?.let { add("Stroke count: $it") }
+                row.string("length_type")?.takeIf(String::isNotBlank)?.let { add("Type: ${label(it)}") }
+                row.string("start_time")?.takeIf(String::isNotBlank)?.let { add("Start: $it") }
+                row.number("moving_time_ms")?.toLong()?.let { add("Moving time: ${formatTime(it)}") }
+            }
+            WorkoutDetailTile(
+                title = when {
+                    rest -> "Rest $sequence"
+                    key == "laps" -> "Interval $sequence"
+                    else -> "Length $sequence"
+                },
+                summary = summary,
+                details = details,
+                isRest = rest,
+            )
+        }
+
+    private fun strokeLabel(stroke: String): String = when (stroke.uppercase()) {
+        "FR", "FREESTYLE" -> "Freestyle"
+        "BR", "BREASTSTROKE" -> "Breaststroke"
+        "BACK", "BK", "BACKSTROKE" -> "Backstroke"
+        "FLY", "BUTTERFLY" -> "Butterfly"
+        "MIXED", "MX" -> "Mixed"
+        else -> stroke
+    }
+
+    private fun formatTime(millis: Long): String {
+        val seconds = millis.coerceAtLeast(0) / 1000
+        val hours = seconds / 3600
+        val minutes = (seconds % 3600) / 60
+        val remainder = seconds % 60
+        return if (hours > 0) "%d:%02d:%02d".format(hours, minutes, remainder) else "%d:%02d".format(minutes, remainder)
+    }
+
+    private fun JsonObject.string(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
+    private fun JsonObject.int(key: String): Int? = this[key]?.jsonPrimitive?.intOrNull
+    private fun JsonObject.number(key: String): Double? = this[key]?.jsonPrimitive?.doubleOrNull
 
     private fun label(key: String): String = when (key) {
         "workout_type" -> "Activity"
