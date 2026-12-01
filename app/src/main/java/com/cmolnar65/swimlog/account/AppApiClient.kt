@@ -1,6 +1,7 @@
 package com.cmolnar65.swimlog.account
 
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -14,6 +15,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 
 internal data class AppAuthorizationAttempt(val state: String, val verifier: String)
 internal data class AppAuthorizationRequest(val pending: AppAuthorizationAttempt, val url: String)
@@ -23,6 +25,7 @@ internal sealed class AppAuthorizationCallback {
     object Invalid : AppAuthorizationCallback()
 }
 internal data class AppTokenGrant(val token: String, val scopes: Set<String>)
+internal enum class WorkoutFileUploadResult { IMPORTED, DUPLICATE, REVIEW_REQUIRED }
 
 internal object AppApiAuthorizationProtocol {
     const val CLIENT_ID = "swimlog_android_api"
@@ -102,6 +105,70 @@ internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.
 
     suspend fun revokeHealthConnect(site: String, token: String): String =
         request(site, "/wp-json/swimlog/v1/me/health-connect-access", "DELETE", null, token)
+
+    suspend fun uploadWorkoutFile(
+        site: String,
+        token: String,
+        fileName: String,
+        sizeBytes: Long,
+        input: InputStream,
+    ): WorkoutFileUploadResult = withContext(Dispatchers.IO) {
+        val origin = runCatching { SwimLogSite.normalize(site) }.getOrElse { throw AppApiRequestException() }
+        val boundary = "SwimLog-${java.util.UUID.randomUUID()}"
+        val safeName = fileName.map { if (it.code in 0x20..0x7e && it != '"' && it != '\\') it else '_' }.joinToString("")
+        val prefix = ("--$boundary\r\n" +
+            "Content-Disposition: form-data; name=\"file\"; filename=\"$safeName\"\r\n" +
+            "Content-Type: application/octet-stream\r\n\r\n").toByteArray(Charsets.US_ASCII)
+        val suffix = "\r\n--$boundary--\r\n".toByteArray(Charsets.US_ASCII)
+        val connection = open(URL("$origin/wp-json/swimlog/v1/workouts/import"))
+        try {
+            connection.requestMethod = "POST"
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 15_000
+            connection.readTimeout = 60_000
+            connection.setRequestProperty("Accept", "application/json")
+            connection.setRequestProperty("Cache-Control", "no-store")
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+            connection.doOutput = true
+            connection.setFixedLengthStreamingMode(prefix.size.toLong() + sizeBytes + suffix.size)
+            connection.outputStream.use { output ->
+                output.write(prefix)
+                input.use { source ->
+                    val buffer = ByteArray(16 * 1024)
+                    var copied = 0L
+                    while (true) {
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        copied += count
+                        if (copied > sizeBytes) throw IOException("Selected file changed while uploading")
+                        output.write(buffer, 0, count)
+                    }
+                    if (copied != sizeBytes) throw IOException("Selected file was incomplete")
+                }
+                output.write(suffix)
+            }
+            val httpStatus = connection.responseCode
+            if (httpStatus !in 200..299) throw AppApiRequestException(httpStatus)
+            val response = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val root = runCatching { Json { ignoreUnknownKeys = true }.parseToJsonElement(response).jsonObject }.getOrNull()
+                ?: throw AppApiRequestException(httpStatus)
+            val result = root["status"]?.toString()?.trim('"')
+                ?: root["data"]?.let { data -> runCatching { data.jsonObject["status"]?.toString()?.trim('"') }.getOrNull() }
+            when (result) {
+                "imported" -> WorkoutFileUploadResult.IMPORTED
+                "duplicate" -> WorkoutFileUploadResult.DUPLICATE
+                "review_required" -> WorkoutFileUploadResult.REVIEW_REQUIRED
+                else -> throw AppApiRequestException(httpStatus)
+            }
+        } catch (failure: AppApiRequestException) {
+            throw failure
+        } catch (_: IOException) {
+            throw AppApiNetworkException()
+        } finally {
+            connection.disconnect()
+        }
+    }
 
     private suspend fun request(site: String, path: String, method: String, body: String?, bearer: String?): String = withContext(Dispatchers.IO) {
         val origin = runCatching { SwimLogSite.normalize(site) }.getOrElse { throw AppApiRequestException() }

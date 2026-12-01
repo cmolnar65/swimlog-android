@@ -6,6 +6,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -43,6 +44,33 @@ class AppApiClientTest {
         client.get("https://swim.example.org/", "slapi_token", "me")
 
         assertEquals("https://swim.example.org/wp-json/swimlog/v1/me", requestedUrl.toString())
+    }
+
+    @Test fun workoutImportUsesOwnerTokenMultipartFileAndRecognizesZipDuplicate() = runBlocking {
+        val token = "slapi_123_${"A".repeat(43)}"
+        val fake = RecordingConnection(
+            URL("https://swim.example.org/wp-json/swimlog/v1/workouts/import"),
+            """{"status":"duplicate"}""",
+        )
+        val client = AppApiClient { fake }
+        val result = client.uploadWorkoutFile(
+            "https://swim.example.org/",
+            token,
+            "workouts.zip",
+            6,
+            ByteArrayInputStream("zip-v1".toByteArray(Charsets.UTF_8)),
+        )
+
+        val body = fake.body.toString(Charsets.ISO_8859_1.name())
+        assertEquals(WorkoutFileUploadResult.DUPLICATE, result)
+        assertEquals("POST", fake.requestMethod)
+        assertEquals("Bearer $token", fake.getRequestProperty("Authorization"))
+        assertTrue(fake.url.toString().endsWith("/workouts/import"))
+        assertTrue(fake.getRequestProperty("Content-Type").startsWith("multipart/form-data; boundary="))
+        assertTrue(body.contains("name=\"file\"; filename=\"workouts.zip\""))
+        assertTrue(body.contains("zip-v1"))
+        assertFalse(body.contains(token))
+        assertTrue(fake.disconnected)
     }
 
     private class RecordingConnection(url: URL, private val response: String) : HttpURLConnection(url) {

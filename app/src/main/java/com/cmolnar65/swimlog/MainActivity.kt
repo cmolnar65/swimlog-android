@@ -63,6 +63,10 @@ import com.cmolnar65.swimlog.sync.HealthReader
 import com.cmolnar65.swimlog.sync.SyncEngine
 import com.cmolnar65.swimlog.sync.SyncFailureMessage
 import com.cmolnar65.swimlog.sync.SyncWorker
+import com.cmolnar65.swimlog.upload.QueuedWorkoutFile
+import com.cmolnar65.swimlog.upload.WorkoutUploadQueue
+import com.cmolnar65.swimlog.upload.WorkoutUploadState
+import com.cmolnar65.swimlog.upload.WorkoutUploadWorker
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.ZoneId
@@ -78,6 +82,7 @@ class MainActivity : ComponentActivity() {
     private val secretStore by lazy { SecretStore(this) }
     private val appApi by lazy { AppApiClient() }
     private val serverCache by lazy { LocalServerCache(applicationContext) }
+    private val workoutUploadQueue by lazy { WorkoutUploadQueue(applicationContext) }
     private lateinit var page: LinearLayout
     private lateinit var status: TextView
     private var currentTab = Tab.HOME
@@ -107,6 +112,14 @@ class MainActivity : ComponentActivity() {
     private var routeConsentIndex = 0
     private var routeOverrides: MutableMap<String, ExerciseRoute> = mutableMapOf()
     private var routeSyncClient: HealthConnectClient? = null
+    private var queuedWorkoutFiles: List<QueuedWorkoutFile> = emptyList()
+    private var uploadQueueLoadInProgress = false
+    private var uploadQueueLoaded = false
+    private var uploadQueueRequestId = 0
+
+    private val workoutFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) queueWorkoutFile(uri)
+    }
 
     private val healthPermissions = HealthConnectPermissions.reads
     private val readPermissionLauncher = registerForActivityResult(
@@ -200,6 +213,7 @@ class MainActivity : ComponentActivity() {
             Tab.CALENDAR -> renderCalendar()
             Tab.WORKOUTS -> renderWorkouts()
             Tab.SETTINGS -> renderSettings()
+            Tab.UPLOAD -> renderUploadWorkout()
         }
         updateRefreshIndicator()
         if (cachePrimed) refreshStaleScreenData()
@@ -315,6 +329,159 @@ class MainActivity : ComponentActivity() {
         privacy.addView(body("Health Connect access is read only. You choose which workout and measurement types Android permits. Records are sent over HTTPS to your connected Swim Log account and are stored privately. You can turn off Health Connect sync here; Health Connect permissions can also be changed in Android Settings."))
         page.addView(privacy, cardParams())
         addStatus()
+    }
+
+    private fun renderUploadWorkout() {
+        page.removeAllViews()
+        page.addView(header("Upload Workout"))
+        if (!secretStore.isAppToken()) {
+            val connect = card()
+            connect.addView(title("Connect your Swim Log account"))
+            connect.addView(body("Connect your account before uploading a workout file."))
+            connect.addView(actionButton("Connect Swim Log") { startAuthorization(incremental = false) })
+            page.addView(connect, cardParams())
+            addStatus()
+            return
+        }
+
+        val upload = card()
+        upload.addView(sectionLabel("WORKOUT FILE"))
+        upload.addView(title("Upload a workout to Swim Log"))
+        upload.addView(body("Choose a FIT, CSV, GPX, TCX, ZIP, or GZ file up to 10 MB. Files are encrypted on this device while queued and upload when a network connection is available."))
+        if ("workouts:write" !in secretStore.appScopes()) {
+            upload.addView(body("This account connection does not currently allow workout uploads. Reconnect the Swim Log account after enabling workout write access."))
+        }
+        upload.addView(actionButton("Choose workout file") { openWorkoutFilePicker() }.apply {
+            isEnabled = "workouts:write" in secretStore.appScopes()
+        })
+        page.addView(upload, cardParams())
+
+        val queueCard = card()
+        queueCard.addView(sectionLabel("UPLOAD QUEUE"))
+        if (uploadQueueLoadInProgress && queuedWorkoutFiles.isEmpty()) {
+            queueCard.addView(body("Loading queued files…"))
+        } else {
+            val currentAccount = secretStore.workoutUploadAccountKey()
+            val visible = queuedWorkoutFiles.filter { it.accountKey == currentAccount }
+            if (visible.isEmpty()) queueCard.addView(body("No workout files are waiting to upload."))
+            visible.forEachIndexed { index, item ->
+                if (index > 0) queueCard.addView(separator())
+                renderUploadQueueEntry(item, queueCard)
+            }
+        }
+        page.addView(queueCard, cardParams())
+        loadWorkoutUploadQueue()
+        addStatus()
+    }
+
+    private fun renderUploadQueueEntry(item: QueuedWorkoutFile, container: LinearLayout) {
+        container.addView(title(item.fileName))
+        container.addView(body("${formatFileSize(item.sizeBytes)} · ${uploadStateLabel(item)}"))
+        item.message?.let { container.addView(body(it)) }
+        container.addView(horizontal {
+            if (item.state == WorkoutUploadState.FAILED) {
+                addView(actionButton("Retry") { retryWorkoutUpload(item.id) }, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            addView(actionButton("Remove") { removeWorkoutUpload(item.id) }, LinearLayout.LayoutParams(0, -2, 1f))
+        })
+    }
+
+    private fun openWorkoutFilePicker() {
+        if (!secretStore.isAppToken()) {
+            statusText = "Connect a Swim Log account before choosing a workout file."
+            refreshCurrentScreen()
+            return
+        }
+        if ("workouts:write" !in secretStore.appScopes()) {
+            statusText = "Workout upload access is not enabled for this account connection."
+            refreshCurrentScreen()
+            return
+        }
+        workoutFilePicker.launch(arrayOf("*/*"))
+    }
+
+    private fun queueWorkoutFile(uri: Uri) {
+        val accountKey = secretStore.workoutUploadAccountKey()
+        if (accountKey == null || !secretStore.isAppToken() || "workouts:write" !in secretStore.appScopes()) {
+            statusText = "Connect a Swim Log account with workout upload access before selecting a file."
+            refreshCurrentScreen()
+            return
+        }
+        lifecycleScope.launch {
+            try {
+                val item = workoutUploadQueue.add(uri, accountKey)
+                statusText = if (isNetworkConnected()) "${item.fileName} is queued for upload." else "${item.fileName} is saved securely and will upload when a network is available."
+                WorkoutUploadWorker.enqueue(applicationContext)
+                refreshWorkoutUploadQueue()
+                refreshCurrentScreen()
+            } catch (failure: IllegalArgumentException) {
+                statusText = failure.message ?: "Choose a supported workout file under 10 MB."
+                refreshCurrentScreen()
+            } catch (_: Exception) {
+                statusText = "The selected file could not be added to the secure upload queue."
+                refreshCurrentScreen()
+            }
+        }
+    }
+
+    private fun loadWorkoutUploadQueue() {
+        if (uploadQueueLoadInProgress || uploadQueueLoaded) return
+        uploadQueueLoadInProgress = true
+        val requestId = ++uploadQueueRequestId
+        lifecycleScope.launch {
+            val entries = runCatching { workoutUploadQueue.entries() }.getOrDefault(emptyList())
+            if (requestId == uploadQueueRequestId) {
+                queuedWorkoutFiles = entries
+                uploadQueueLoaded = true
+            }
+            uploadQueueLoadInProgress = false
+            if (currentTab == Tab.UPLOAD) showScreen(Tab.UPLOAD)
+        }
+    }
+
+    private suspend fun refreshWorkoutUploadQueue() {
+        val requestId = ++uploadQueueRequestId
+        queuedWorkoutFiles = runCatching { workoutUploadQueue.entries() }.getOrDefault(emptyList())
+        if (requestId == uploadQueueRequestId) uploadQueueLoaded = true
+    }
+
+    private fun retryWorkoutUpload(id: String) {
+        lifecycleScope.launch {
+            workoutUploadQueue.retry(id)
+            WorkoutUploadWorker.enqueue(applicationContext)
+            statusText = "Workout upload queued for retry."
+            refreshWorkoutUploadQueue()
+            showScreen(Tab.UPLOAD)
+        }
+    }
+
+    private fun removeWorkoutUpload(id: String) {
+        lifecycleScope.launch {
+            workoutUploadQueue.remove(id)
+            statusText = "Workout file removed from the upload queue."
+            refreshWorkoutUploadQueue()
+            showScreen(Tab.UPLOAD)
+        }
+    }
+
+    private fun uploadStateLabel(item: QueuedWorkoutFile): String = when (item.state) {
+        WorkoutUploadState.QUEUED -> "Waiting for network"
+        WorkoutUploadState.UPLOADING -> "Uploading"
+        WorkoutUploadState.FAILED -> "Needs attention"
+        WorkoutUploadState.IMPORTED -> "Imported"
+        WorkoutUploadState.DUPLICATE -> "Already imported"
+        WorkoutUploadState.REVIEW_REQUIRED -> "Waiting for review"
+    }
+
+    private fun formatFileSize(size: Long): String = if (size < 1024L * 1024L) {
+        "${(size / 1024.0).coerceAtLeast(1.0).toInt()} KB"
+    } else "${"%.1f".format(Locale.getDefault(), size / (1024.0 * 1024.0))} MB"
+
+    private fun isNetworkConnected(): Boolean {
+        val manager = getSystemService(android.net.ConnectivityManager::class.java)
+        return manager.activeNetwork?.let { network ->
+            manager.getNetworkCapabilities(network)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        } == true
     }
 
     private fun renderCalendar() {
@@ -795,10 +962,7 @@ class MainActivity : ComponentActivity() {
                                         setOnMenuItemClickListener { disconnectAccount(); true }
                                     }
                                     HeaderMenuAction.SETTINGS -> setOnMenuItemClickListener { showScreen(Tab.SETTINGS); true }
-                                    HeaderMenuAction.PLACEHOLDER -> {
-                                        isEnabled = false
-                                        contentDescription = "Reserved for future use"
-                                    }
+                                    HeaderMenuAction.UPLOAD_WORKOUT -> setOnMenuItemClickListener { showScreen(Tab.UPLOAD); true }
                                 }
                             }
                         }
@@ -934,6 +1098,7 @@ class MainActivity : ComponentActivity() {
             Tab.CALENDAR -> renderCalendar()
             Tab.WORKOUTS -> renderWorkouts()
             Tab.SETTINGS -> renderSettings()
+            Tab.UPLOAD -> renderUploadWorkout()
         }
     }
 
@@ -1513,7 +1678,7 @@ class MainActivity : ComponentActivity() {
         else -> value
     }
 
-    private enum class Tab { HOME, CALENDAR, WORKOUTS, SETTINGS }
+    private enum class Tab { HOME, CALENDAR, WORKOUTS, SETTINGS, UPLOAD }
     companion object {
         private const val PROVIDER_PACKAGE = "com.google.android.apps.healthdata"
         private const val PREFS = "client_settings"
