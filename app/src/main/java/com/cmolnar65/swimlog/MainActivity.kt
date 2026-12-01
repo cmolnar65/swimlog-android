@@ -236,7 +236,6 @@ class MainActivity : ComponentActivity() {
         )
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             window.isNavigationBarContrastEnforced = false
-            window.isStatusBarContrastEnforced = false
         }
         showScreen(Tab.HOME)
         primeLocalCache()
@@ -1520,6 +1519,7 @@ class MainActivity : ComponentActivity() {
                         isClickable = true
                         isFocusable = true
                         contentDescription = "${section.title}. Expand details."
+                        ViewCompat.setStateDescription(this, "Collapsed")
                     }
                     sectionContent.visibility = View.GONE
                     sectionCard.addView(header)
@@ -1529,7 +1529,7 @@ class MainActivity : ComponentActivity() {
                         sectionContent.visibility = if (expanded) View.VISIBLE else View.GONE
                         indicator.text = if (expanded) "⌃" else "⌄"
                         header.contentDescription = "${section.title}. ${if (expanded) "Collapse" else "Expand"} details."
-                        header.announceForAccessibility("${section.title} ${if (expanded) "expanded" else "collapsed"}")
+                        ViewCompat.setStateDescription(header, if (expanded) "Expanded" else "Collapsed")
                     }
                 } else {
                     sectionCard.addView(sectionLabel(section.title.uppercase(Locale.getDefault())))
@@ -1663,12 +1663,15 @@ class MainActivity : ComponentActivity() {
             detailRows.addView(workoutDetailTile(child), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(5) })
         }
         if (hasExpandableContent) {
+            tileCard.contentDescription = "${tile.title}. ${if (expandedByDefault) "Collapse" else "Expand"} details."
+            ViewCompat.setStateDescription(tileCard, if (expandedByDefault) "Expanded" else "Collapsed")
             tileCard.addView(detailRows)
             tileCard.setOnClickListener {
                 val expanded = detailRows.visibility != View.VISIBLE
                 detailRows.visibility = if (expanded) View.VISIBLE else View.GONE
                 expandIndicator.text = if (expanded) "⌃" else "⌄"
-                tileCard.announceForAccessibility(if (expanded) "${tile.title} expanded" else "${tile.title} collapsed")
+                tileCard.contentDescription = "${tile.title}. ${if (expanded) "Collapse" else "Expand"} details."
+                ViewCompat.setStateDescription(tileCard, if (expanded) "Expanded" else "Collapsed")
             }
         }
         return tileCard

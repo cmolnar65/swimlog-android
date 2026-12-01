@@ -17,6 +17,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 
+private val APP_API_JSON = Json { ignoreUnknownKeys = true }
+
 internal data class AppAuthorizationAttempt(val state: String, val verifier: String)
 internal data class AppAuthorizationRequest(val pending: AppAuthorizationAttempt, val url: String)
 internal sealed class AppAuthorizationCallback {
@@ -81,12 +83,12 @@ internal object AppApiAuthorizationProtocol {
         return AppAuthorizationCallback.Invalid
     }
 
-    internal fun tokenRequest(code: String, verifier: String): String = JSON.encodeToString(
+    internal fun tokenRequest(code: String, verifier: String): String = APP_API_JSON.encodeToString(
         TokenRequest("authorization_code", CLIENT_ID, REDIRECT_URI, code, verifier),
     )
 
     internal fun parseTokenResponse(response: String): AppTokenGrant {
-        val result = runCatching { JSON.decodeFromString<TokenResponse>(response) }.getOrNull()
+        val result = runCatching { APP_API_JSON.decodeFromString<TokenResponse>(response) }.getOrNull()
             ?: throw AppApiRequestException()
         if (!result.tokenType.equals("Bearer", true) || !Regex("^$TOKEN_PATTERN$").matches(result.accessToken)) throw AppApiRequestException()
         val scopes = result.scope.split(' ').filter(String::isNotBlank).toSet()
@@ -95,7 +97,6 @@ internal object AppApiAuthorizationProtocol {
     }
 
     private fun encode(value: String) = URLEncoder.encode(value, "UTF-8")
-    private val JSON = Json { ignoreUnknownKeys = true }
 }
 
 internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }) {
@@ -169,7 +170,7 @@ internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.
             val httpStatus = connection.responseCode
             if (httpStatus !in 200..299) throw AppApiRequestException(httpStatus)
             val response = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val root = runCatching { Json { ignoreUnknownKeys = true }.parseToJsonElement(response).jsonObject }.getOrNull()
+            val root = runCatching { APP_API_JSON.parseToJsonElement(response).jsonObject }.getOrNull()
                 ?: throw AppApiRequestException(httpStatus)
             val data = root["data"]?.let { runCatching { it.jsonObject }.getOrNull() } ?: root
             val result = data["status"]?.toString()?.trim('"')
