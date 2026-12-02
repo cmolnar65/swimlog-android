@@ -86,7 +86,7 @@ internal class StructuredPrescriptionEditor(context: Context, initial: JsonObjec
         }
     }
 
-    private inner class Node(private val type: String, initial: JsonObject?, depth: Int, inLadder: Boolean) {
+    private inner class Node(private val type: String, private val initial: JsonObject?, depth: Int, inLadder: Boolean) {
         val view = column().apply {
             val indent = (12 * resources.displayMetrics.density).toInt()
             if (depth > 0) setPadding(indent, 0, 0, 0)
