@@ -131,7 +131,30 @@ internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.
         fileName: String,
         sizeBytes: Long,
         input: InputStream,
-    ): WorkoutFileUploadResult = withContext(Dispatchers.IO) {
+    ): WorkoutFileUploadResult {
+        val response = uploadMultipart(site, token, "workouts/import", fileName, sizeBytes, input)
+        val root = runCatching { APP_API_JSON.parseToJsonElement(response).jsonObject }.getOrNull()
+            ?: throw AppApiRequestException()
+        val data = root["data"]?.let { runCatching { it.jsonObject }.getOrNull() } ?: root
+        return when (data["status"]?.toString()?.trim('"')) {
+            "imported" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.IMPORTED, data["workout_id"]?.toString()?.toLongOrNull())
+            "duplicate" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.DUPLICATE)
+            "review_required" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.REVIEW_REQUIRED)
+            else -> throw AppApiRequestException()
+        }
+    }
+
+    suspend fun previewTrainingPdf(site: String, token: String, bytes: ByteArray): String =
+        uploadMultipart(site, token, "structured-workouts/pdf/preview", "plan.pdf", bytes.size.toLong(), bytes.inputStream())
+
+    private suspend fun uploadMultipart(
+        site: String,
+        token: String,
+        route: String,
+        fileName: String,
+        sizeBytes: Long,
+        input: InputStream,
+    ): String = withContext(Dispatchers.IO) {
         val origin = runCatching { SwimLogSite.normalize(site) }.getOrElse { throw AppApiRequestException() }
         val boundary = "SwimLog-${java.util.UUID.randomUUID()}"
         val safeName = fileName.map { if (it.code in 0x20..0x7e && it != '"' && it != '\\') it else '_' }.joinToString("")
@@ -139,7 +162,7 @@ internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.
             "Content-Disposition: form-data; name=\"file\"; filename=\"$safeName\"\r\n" +
             "Content-Type: application/octet-stream\r\n\r\n").toByteArray(Charsets.US_ASCII)
         val suffix = "\r\n--$boundary--\r\n".toByteArray(Charsets.US_ASCII)
-        val connection = open(URL("$origin/wp-json/swimlog/v1/workouts/import"))
+        val connection = open(URL("$origin/wp-json/swimlog/v1/$route"))
         try {
             connection.requestMethod = "POST"
             connection.instanceFollowRedirects = false
@@ -169,17 +192,7 @@ internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.
             }
             val httpStatus = connection.responseCode
             if (httpStatus !in 200..299) throw AppApiRequestException(httpStatus)
-            val response = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val root = runCatching { APP_API_JSON.parseToJsonElement(response).jsonObject }.getOrNull()
-                ?: throw AppApiRequestException(httpStatus)
-            val data = root["data"]?.let { runCatching { it.jsonObject }.getOrNull() } ?: root
-            val result = data["status"]?.toString()?.trim('"')
-            when (result) {
-                "imported" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.IMPORTED, data["workout_id"]?.toString()?.toLongOrNull())
-                "duplicate" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.DUPLICATE)
-                "review_required" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.REVIEW_REQUIRED)
-                else -> throw AppApiRequestException(httpStatus)
-            }
+            connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         } catch (failure: AppApiRequestException) {
             throw failure
         } catch (_: IOException) {

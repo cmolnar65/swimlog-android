@@ -2,9 +2,20 @@ package com.cmolnar65.swimlog.account
 
 import kotlinx.serialization.json.*
 
-internal data class StructuredPrescription(val id: Long, val title: String, val lines: List<String>)
+internal data class StructuredPrescription(val id: Long, val title: String, val lines: List<String>, val document: JsonObject, val locked: Boolean, val hidden: Boolean)
 
 internal object StructuredPrescriptions {
+    fun distance(document: JsonObject): Double =
+        document.getValue("sections").jsonArray.sumOf { nodeDistance(it.jsonObject) }
+
+    private fun nodeDistance(node: JsonObject): Double = when (node.getValue("type").jsonPrimitive.content) {
+        "step" -> node.getValue("distance").jsonPrimitive.double
+        "ladder" -> node.getValue("rungs").jsonArray.sumOf { nodeDistance(it.jsonObject) }
+        "repeat" -> node.getValue("count").jsonPrimitive.int *
+            node.getValue("children").jsonArray.sumOf { nodeDistance(it.jsonObject) }
+        else -> node.getValue("children").jsonArray.sumOf { nodeDistance(it.jsonObject) }
+    }
+
     fun linked(raw: String): StructuredPrescription? =
         Json.parseToJsonElement(raw).jsonObject.getValue("structure").let {
             if (it == JsonNull) null else parse(it.jsonObject)
@@ -13,13 +24,22 @@ internal object StructuredPrescriptions {
     fun library(raw: String): List<StructuredPrescription> =
         Json.parseToJsonElement(raw).jsonObject.getValue("structured_workouts").jsonArray.map { parse(it.jsonObject) }
 
-    private fun parse(row: JsonObject): StructuredPrescription {
+    fun preview(row: JsonObject) = parse(row, 0L)
+
+    private fun parse(row: JsonObject, previewId: Long? = null): StructuredPrescription {
         val document = row.getValue("document").jsonObject
         val unit = document.getValue("unit").jsonPrimitive.content
         val lines = buildList {
             document.getValue("sections").jsonArray.forEach { appendNode(it.jsonObject, unit, 0) }
         }
-        return StructuredPrescription(row.getValue("id").jsonPrimitive.long, row.getValue("title").jsonPrimitive.content, lines)
+        return StructuredPrescription(
+            previewId ?: row.getValue("id").jsonPrimitive.long,
+            row.getValue("title").jsonPrimitive.content,
+            lines,
+            document,
+            row["locked"]?.jsonPrimitive?.booleanOrNull == true,
+            row["hidden"]?.jsonPrimitive?.booleanOrNull == true,
+        )
     }
 
     private fun MutableList<String>.appendNode(node: JsonObject, unit: String, depth: Int) {

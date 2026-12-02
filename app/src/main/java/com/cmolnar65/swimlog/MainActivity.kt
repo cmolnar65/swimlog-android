@@ -101,6 +101,10 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 
 class MainActivity : ComponentActivity() {
     private val secretStore by lazy { SecretStore(this) }
@@ -185,6 +189,45 @@ class MainActivity : ComponentActivity() {
     private var selectedUploadLocationId: Long? = null
     private var selectedUploadLocationName: String? = null
     private var uploadLocationsRequestId = 0
+
+    private var pendingWorkoutPhoto: ((Uri) -> Unit)? = null
+    private val workoutPhotoPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val handle = pendingWorkoutPhoto
+        pendingWorkoutPhoto = null
+        if (uri != null) handle?.invoke(uri)
+    }
+
+    private data class PdfImportAccount(val site: String, val token: String)
+    private var pendingPdfImport: PdfImportAccount? = null
+    private data class PrescriptionExport(val account: PdfImportAccount, val bytes: ByteArray)
+    private var pendingPrescriptionExport: PrescriptionExport? = null
+    private val trainingPdfPicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val account = pendingPdfImport
+        pendingPdfImport = null
+        if (uri != null && account != null && isCurrentConnection(account.site, account.token)) {
+            uploadTrainingPdf(uri, account)
+        }
+    }
+    private val prescriptionExportPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val export = pendingPrescriptionExport
+        pendingPrescriptionExport = null
+        val uri = result.data?.data
+        if (result.resultCode == android.app.Activity.RESULT_OK && uri != null && export != null && isCurrentConnection(export.account.site, export.account.token)) {
+            lifecycleScope.launch {
+                try {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        requireNotNull(contentResolver.openOutputStream(uri, "wt")).use { it.write(export.bytes) }
+                    }
+                    android.widget.Toast.makeText(this@MainActivity, "Prescription exported.", android.widget.Toast.LENGTH_SHORT).show()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    AlertDialog.Builder(this@MainActivity).setMessage("Could not write the export to that location.")
+                        .setPositiveButton("Close", null).show()
+                }
+            }
+        }
+    }
 
     private val workoutFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) queueWorkoutFile(uri)
@@ -1169,6 +1212,13 @@ class MainActivity : ComponentActivity() {
         val date = calendarCursor()
         val range = CalendarDateRanges.visible(date, calendarMonthMode, configuredWeekStart)
         page.addView(calendarControls(range), cardParams())
+        page.addView(outlinedButton("Prescription library") { showPrescriptionLibrary() }, cardParams())
+        if ("planning:write" in secretStore.appScopes()) {
+            page.addView(actionButton("Duplicate calendar week") {
+                showBatchPlanning(CalendarDateRanges.startOfWeek(date, configuredWeekStart))
+            }, cardParams())
+        }
+
         val visibleData = calendarData?.takeIf { calendarDataRange == range }
         if (visibleData == null) {
             val loading = card()
@@ -1492,6 +1542,16 @@ class MainActivity : ComponentActivity() {
             workout.averageCadence?.let { addView(body("Average cadence: ${it.toInt()}")) }
             workout.maxCadence?.let { addView(body("Maximum cadence: ${it.toInt()}")) }
         }, cardParams())
+        page.addView(actionButton("Workout photos") { showWorkoutPhotos(workout.id) }, cardParams())
+        if ("workouts:write" in secretStore.appScopes()) {
+            page.addView(actionButton("Edit location") { loadWorkoutLocations(workout) }, cardParams())
+            page.addView(actionButton("Edit notes") { openRecordedWorkoutEditor(workout, manual = false) }, cardParams())
+            if (workout.type == "pool" && workout.sourceType == "manual") {
+                page.addView(actionButton("Edit manual pool workout") { openRecordedWorkoutEditor(workout, manual = true) }, cardParams())
+            }
+            page.addView(actionButton("Rebuild workout") { checkWorkoutRebuild(workout.id) }, cardParams())
+            page.addView(outlinedButton("Delete workout") { confirmWorkoutDelete(workout.id) }, cardParams())
+        }
         if (workout.type == "pool" || workout.type == "open_water") {
             page.addView(actionButton("Create planned workout") {
                 showPlannedWorkoutForm(
@@ -1499,6 +1559,9 @@ class MainActivity : ComponentActivity() {
                     recordedSwim = workout,
                 )
             }, cardParams())
+        }
+        if (workout.type == "pool") {
+            page.addView(actionButton("Create plan with swim sets") { previewSwimPlan(workout.id) }, cardParams())
         }
         when {
             workoutDetailLoading -> page.addView(card().apply { addView(title("Loading workout details…")) }, cardParams())
@@ -1786,6 +1849,11 @@ class MainActivity : ComponentActivity() {
                 val units = dashboard?.units ?: DisplayUnits()
                 val sections = WorkoutDetailParser.parse(raw, UnitFormatter.workoutUnit(selectedWorkout?.type, units), units.showSecondary)
                 if (requestId != workoutDetailRequestId || !isCurrentConnection(site, token)) return@launch
+                val detail = Json.parseToJsonElement(raw).jsonObject
+                val row = DashboardResponseParser.parseWorkoutRows(
+                    kotlinx.serialization.json.JsonArray(listOf(detail)), dashboard?.zone ?: ZoneId.systemDefault(),
+                ).firstOrNull()
+                if (row != null && selectedWorkout?.id == row.id) selectedWorkout = row
                 if (sections.isEmpty()) workoutDetailError = "No additional details are available for this workout."
                 else workoutDetailSections = sections
             } catch (_: AppApiNetworkException) {
@@ -2149,6 +2217,10 @@ class MainActivity : ComponentActivity() {
                 }
                 if (plan.status == "planned" && plan.completedWorkoutId == null) addAction(PlanAction.MOVE)
                 addAction(PlanAction.DUPLICATE)
+                addView(actionButton("Repeat plan") {
+                    detailDialog?.dismiss()
+                    showBatchPlanning(plan.date, plan.id)
+                })
                 when (plan.status) {
                     "planned" -> if (plan.completedWorkoutId == null) {
                         addAction(PlanAction.SKIP)
@@ -2373,6 +2445,814 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun planningDateButton(initial: LocalDate, onDate: (LocalDate) -> Unit): Button {
+        var date = initial
+        return Button(this).apply {
+            text = initial.toString()
+            setOnClickListener {
+                DatePickerDialog(this@MainActivity, { _, year, month, day ->
+                    date = LocalDate.of(year, month + 1, day)
+                    onDate(date)
+                    text = date.toString()
+                }, date.year, date.monthValue - 1, date.dayOfMonth).show()
+            }
+        }
+    }
+
+    private fun openRecordedWorkoutEditor(workout: DashboardWorkout, manual: Boolean) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val route = "workouts/${workout.id}"
+        val loading = AlertDialog.Builder(this).setMessage("Loading workout for editing…")
+            .setNegativeButton("Cancel", null).show()
+        lifecycleScope.launch {
+            try {
+                val raw = appApi.get(site, token, if (manual) "$route/manual-document" else "$route/edit-metadata")
+                val response = Json.parseToJsonElement(raw).jsonObject
+                if (!loading.isShowing || !isCurrentConnection(site, token)) return@launch
+                if (manual) {
+                    val editor = ManualPoolWorkoutEditor(this@MainActivity, response.getValue("document").jsonObject)
+                    val fields = card().apply { addView(editor.view) }
+                    planningForm("Edit manual pool workout", fields, scope = "workouts:write", submit = { origin, accessToken ->
+                        require(origin == site && accessToken == token) { "The account changed. Reopen the workout." }
+                        // Read current metadata because location and notes may have changed since the source was saved.
+                        val metadata = Json.parseToJsonElement(appApi.get(site, token, "$route/edit-metadata")).jsonObject
+                        require(isCurrentConnection(site, token)) { "The account changed. Reopen the workout." }
+                        appApi.patchJson(site, token, route, JsonObject(mapOf("document" to editor.document(metadata))).toString())
+                    }) { refreshRecordedWorkout(workout.id, "Manual workout saved.") }
+                } else {
+                    val notes = EditText(this@MainActivity).apply {
+                        hint = "Workout notes"
+                        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                        minLines = 4
+                        setText(response.getValue("notes").jsonPrimitive.content)
+                    }
+                    planningForm("Edit workout notes", card().apply { addView(notes) }, scope = "workouts:write", submit = { origin, accessToken ->
+                        require(origin == site && accessToken == token) { "The account changed. Reopen the workout." }
+                        appApi.patchJson(site, token, route, JsonObject(mapOf("notes" to JsonPrimitive(notes.text.toString()))).toString())
+                    }) { refreshRecordedWorkout(workout.id, "Workout notes saved.") }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (loading.isShowing && isCurrentConnection(site, token)) {
+                    val message = if (failure is AppApiRequestException && failure.status == 404)
+                        "The workout source or editing API is unavailable on this Swim Log server."
+                    else "Could not load the workout for editing. Check your connection and access."
+                    AlertDialog.Builder(this@MainActivity).setMessage(message).setPositiveButton("Close", null).show()
+                }
+            } finally {
+                loading.dismiss()
+            }
+        }
+    }
+
+    private fun checkWorkoutRebuild(id: Long) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val route = "workouts/$id/rebuild"
+        val loading = AlertDialog.Builder(this).setMessage("Checking preserved source files…")
+            .setNegativeButton("Cancel", null).show()
+        lifecycleScope.launch {
+            try {
+                val raw = appApi.get(site, token, route)
+                val eligible = Json.parseToJsonElement(raw).jsonObject.getValue("eligible").jsonPrimitive.content == "true"
+                if (!loading.isShowing || !isCurrentConnection(site, token)) return@launch
+                if (!eligible) {
+                    AlertDialog.Builder(this@MainActivity).setTitle("Rebuild unavailable")
+                        .setMessage("This workout has no usable preserved FIT, CSV, GPX, or TCX source.")
+                        .setPositiveButton("Close", null).show()
+                    return@launch
+                }
+                val fields = card().apply {
+                    addView(body("Reprocess the preserved files and recalculate workout details and performances? Location, notes, and photo links are kept."))
+                }
+                planningForm("Rebuild workout", fields, scope = "workouts:write", submitLabel = "Rebuild", submit = { origin, accessToken ->
+                    require(origin == site && accessToken == token) { "The account changed. Reopen the workout." }
+                    try {
+                        appApi.postJson(site, token, route, "{}")
+                    } catch (failure: AppApiRequestException) {
+                        if (failure.status == 409) throw IllegalArgumentException("A required preserved file is no longer available.")
+                        throw failure
+                    }
+                }) { refreshRecordedWorkout(id, "Workout rebuilt.") }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (loading.isShowing && isCurrentConnection(site, token)) {
+                    AlertDialog.Builder(this@MainActivity).setMessage("Could not check rebuild availability. Check your connection and Swim Log server version.")
+                        .setPositiveButton("Close", null).show()
+                }
+            } finally {
+                loading.dismiss()
+            }
+        }
+    }
+
+    private fun confirmWorkoutDelete(id: Long) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val fields = card().apply {
+            addView(body("Delete this recorded workout from Swim Log? This cannot be undone."))
+        }
+        planningForm("Delete workout", fields, scope = "workouts:write", submitLabel = "Delete", submit = { origin, accessToken ->
+            require(origin == site && accessToken == token) { "The account changed. Reopen the workout." }
+            appApi.delete(site, token, "workouts/$id")
+        }) {
+            workoutRows = workoutRows.filterNot { it.id == id }
+            dashboard = dashboard?.let { it.copy(workouts = it.workouts.filterNot { row -> row.id == id }) }
+            calendarData = calendarData?.let { it.copy(workouts = it.workouts.filterNot { row -> row.id == id }) }
+            if (selectedWorkout?.id == id) closeWorkoutDetails()
+            refreshRecordedWorkout(id, "Workout deleted.")
+        }
+    }
+
+    private fun refreshRecordedWorkout(id: Long, message: String) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        statusText = message
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
+        workoutListFetchedAt = 0L
+        workoutListRequestId++
+        workoutListLoading = false
+        loadWorkoutPage(1, force = true)
+        loadDashboard(force = true)
+        calendarDataRange?.let { loadCalendar(it, force = true) }
+        if (selectedWorkout?.id == id && isCurrentConnection(site, token)) {
+            workoutDetailRequestId++
+            workoutDetailLoading = false
+            workoutDetailSections = null
+            loadWorkoutDetails(id)
+        }
+    }
+
+    private fun showWorkoutPhotos(workoutId: Long) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val route = "workouts/$workoutId/photos"
+        val canWrite = "workouts:write" in secretStore.appScopes()
+        val photos = card()
+        val feedback = body("Loading photos…").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val dialog = AlertDialog.Builder(this).setTitle("Workout photos")
+            .setView(ScrollView(this).apply { addView(photos) })
+            .setNegativeButton("Close", null).show()
+        photos.addView(feedback)
+        val controls = mutableListOf<Button>()
+        var saving = false
+
+        fun refresh() {
+            dialog.dismiss()
+            if (isCurrentConnection(site, token)) showWorkoutPhotos(workoutId)
+        }
+
+        fun changePhoto(request: suspend () -> Unit) {
+            if (saving || !dialog.isShowing || !isCurrentConnection(site, token)) return
+            saving = true
+            controls.forEach { it.isEnabled = false }
+            dialog.setCancelable(false)
+            val close = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+            close.isEnabled = false
+            feedback.text = "Saving photo change…"
+            lifecycleScope.launch {
+                try {
+                    request()
+                    refresh()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    feedback.text = when {
+                        failure is AppApiRequestException && failure.status == 409 -> "Photos changed on the server. Reopen this screen to refresh."
+                        failure is AppApiRequestException && failure.status == 403 -> "Swim Log denied workout write access."
+                        failure is AppApiNetworkException -> "Could not confirm the save. Reopen this screen before trying again."
+                        failure is IllegalArgumentException -> "Choose a readable image that can be saved as a JPEG under 4 MiB."
+                        else -> "Swim Log could not save the photo change."
+                    }
+                } finally {
+                    saving = false
+                    controls.forEach { it.isEnabled = true }
+                    dialog.setCancelable(true)
+                    close.isEnabled = true
+                }
+            }
+        }
+
+        fun pickPhoto(replaceId: Long?) {
+            pendingWorkoutPhoto = { uri ->
+                changePhoto {
+                    val image = encodeWorkoutPhoto(uri)
+                    val fields = mutableMapOf("image" to JsonPrimitive(image))
+                    replaceId?.let { fields["replace_id"] = JsonPrimitive(it) }
+                    if (!isCurrentConnection(site, token)) throw AppApiRequestException(403)
+                    appApi.postJson(site, token, route, JsonObject(fields).toString())
+                }
+            }
+            workoutPhotoPicker.launch("image/*")
+        }
+
+        lifecycleScope.launch {
+            try {
+                val raw = appApi.get(site, token, route)
+                val ids = Json.parseToJsonElement(raw).jsonObject.getValue("photo_ids").jsonArray
+                    .map { it.jsonPrimitive.content.toLong() }
+                if (!dialog.isShowing || !isCurrentConnection(site, token)) return@launch
+                feedback.text = if (ids.isEmpty()) "No photos attached." else ""
+                ids.forEachIndexed { index, id ->
+                    val image = ImageView(this@MainActivity).apply {
+                        contentDescription = "Workout photo ${index + 1}"
+                        adjustViewBounds = true
+                    }
+                    photos.addView(body("Photo ${index + 1}"))
+                    photos.addView(image)
+                    if (canWrite) {
+                        controls += actionButton("Replace photo ${index + 1}") { pickPhoto(id) }.also { photos.addView(it) }
+                        controls += actionButton("Remove photo ${index + 1}") {
+                            AlertDialog.Builder(this@MainActivity).setTitle("Remove photo from workout?")
+                                .setMessage("The image stays in the WordPress Media Library.")
+                                .setNegativeButton("Keep", null).setPositiveButton("Remove") { _, _ ->
+                                    changePhoto { appApi.delete(site, token, "$route/$id") }
+                                }.show()
+                        }.also { photos.addView(it) }
+                    }
+                    lifecycleScope.launch {
+                        try {
+                            val response = appApi.get(site, token, "$route/$id")
+                            val encoded = Json.parseToJsonElement(response).jsonObject.getValue("image").jsonPrimitive.content
+                            val thumbnail = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                require(encoded.length <= 5_592_408)
+                                val bytes = android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+                                android.graphics.ImageDecoder.decodeBitmap(
+                                    android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes)),
+                                ) { decoder, info, _ ->
+                                    val ratio = maxOf(info.size.width, info.size.height).coerceAtLeast(800) / 800.0
+                                    decoder.setTargetSize((info.size.width / ratio).toInt().coerceAtLeast(1),
+                                        (info.size.height / ratio).toInt().coerceAtLeast(1))
+                                }
+                            }
+                            if (dialog.isShowing && isCurrentConnection(site, token)) image.setImageBitmap(thumbnail)
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            if (dialog.isShowing) image.contentDescription = "Photo ${index + 1} preview unavailable"
+                        }
+                    }
+                }
+                if (canWrite && ids.size < 3) {
+                    controls += actionButton("Add photo") { pickPhoto(null) }.also { photos.addView(it) }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (dialog.isShowing) feedback.text =
+                    if (failure is AppApiRequestException && failure.status == 404) "Photo management requires a Swim Log server with the workout photo API."
+                    else "Could not load workout photos. Check your connection and reopen this screen."
+            }
+        }
+    }
+
+    private suspend fun encodeWorkoutPhoto(uri: Uri): String =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val bitmap = try {
+                android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(contentResolver, uri)) { decoder, info, _ ->
+                    decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+                    val ratio = maxOf(info.size.width, info.size.height).coerceAtLeast(1600) / 1600.0
+                    decoder.setTargetSize((info.size.width / ratio).toInt().coerceAtLeast(1),
+                        (info.size.height / ratio).toInt().coerceAtLeast(1))
+                }
+            } catch (failure: java.io.IOException) {
+                throw IllegalArgumentException("Could not decode the selected image.", failure)
+            }
+            try {
+                val output = java.io.ByteArrayOutputStream()
+                require(bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, output) &&
+                    output.size() in 1..4_194_304)
+                android.util.Base64.encodeToString(output.toByteArray(), android.util.Base64.NO_WRAP)
+            } finally {
+                bitmap.recycle()
+            }
+        }
+
+    private fun loadWorkoutLocations(workout: DashboardWorkout) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val loading = AlertDialog.Builder(this).setTitle("Edit location")
+            .setMessage("Loading saved locations…").setNegativeButton("Close", null).show()
+        lifecycleScope.launch {
+            try {
+                val raw = appApi.get(site, token, "locations")
+                require(Json.parseToJsonElement(raw).jsonObject["locations"] is kotlinx.serialization.json.JsonArray)
+                if (loading.isShowing && isCurrentConnection(site, token)) {
+                    loading.dismiss()
+                    showWorkoutLocationEditor(workout, LocationResponseParser.parse(raw), site, token)
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (loading.isShowing && isCurrentConnection(site, token)) {
+                    AlertDialog.Builder(this@MainActivity).setTitle("Could not load locations")
+                        .setMessage("Check your connection or Swim Log access.")
+                        .setPositiveButton("Retry") { _, _ -> loadWorkoutLocations(workout) }
+                        .setNegativeButton("Close", null).show()
+                }
+            } finally {
+                loading.dismiss()
+            }
+        }
+    }
+
+    private fun showWorkoutLocationEditor(
+        workout: DashboardWorkout,
+        locations: List<SwimLocation>,
+        site: String,
+        token: String,
+    ) {
+        val picker = Spinner(this).apply {
+            val options = listOf("Choose a location", "No location") + locations.map { it.name } + "New location"
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, options)
+        }
+        val newName = EditText(this).apply {
+            hint = "New location name"
+            setSingleLine(true)
+            visibility = View.GONE
+        }
+        val newPosition = locations.size + 2
+        picker.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                newName.visibility = if (position == newPosition) View.VISIBLE else View.GONE
+            }
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+        }
+        val fields = card().apply {
+            addView(body(workout.location?.let { "Current location: $it" } ?: "No location assigned"))
+            addView(picker)
+            addView(newName)
+        }
+        var created: SwimLocation? = null
+        var savedName: String? = null
+        planningForm("Edit location", fields, scope = "workouts:write", submit = { origin, accessToken ->
+            require(origin == site && accessToken == token) { "The Swim Log connection changed. Reopen the workout." }
+            val position = picker.selectedItemPosition
+            require(position in 1..newPosition) { "Choose a location or select No location." }
+            val location = when (position) {
+                1 -> null
+                newPosition -> {
+                    val name = newName.text.toString().trim()
+                    require(name.isNotEmpty()) { "Enter a location name." }
+                    (created?.takeIf { it.name == name } ?: locations.firstOrNull { it.name.equals(name, true) }
+                        ?: LocationResponseParser.parseCreated(appApi.postJson(site, token, "locations",
+                            LocationResponseParser.createPayload(name, null, null)))
+                            ?.also { created = it }
+                        ?: throw AppApiRequestException())
+                }
+                else -> locations[position - 2]
+            }
+            savedName = location?.name
+            val payload = JsonObject(mapOf("location_id" to (location?.let { JsonPrimitive(it.id) }
+                ?: kotlinx.serialization.json.JsonNull)))
+            appApi.patchJson(site, token, "workouts/${workout.id}", payload.toString())
+        }) {
+            fun update(row: DashboardWorkout) = if (row.id == workout.id) row.copy(location = savedName) else row
+            selectedWorkout = selectedWorkout?.let(::update)
+            workoutRows = workoutRows.map(::update)
+            dashboard = dashboard?.let { it.copy(workouts = it.workouts.map(::update)) }
+            calendarData = calendarData?.let { it.copy(workouts = it.workouts.map(::update)) }
+            workoutListFetchedAt = 0L
+            statusText = "Workout location saved."
+            refreshCurrentScreen()
+            loadDashboard(force = true)
+            calendarDataRange?.let { loadCalendar(it, force = true) }
+        }
+    }
+
+    private fun planningForm(
+        heading: String,
+        fields: LinearLayout,
+        submit: suspend (String, String) -> String,
+        scope: String = "planning:write",
+        submitLabel: String = "Save",
+        onSaved: (String) -> Unit,
+    ) {
+        val feedback = body("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        fields.addView(feedback)
+        val dialog = AlertDialog.Builder(this).setTitle(heading)
+            .setView(ScrollView(this).apply { addView(fields) })
+            .setNegativeButton("Close", null).setPositiveButton(submitLabel, null).show()
+        val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        val close = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+        save.setOnClickListener {
+            val site = secretStore.endpoint() ?: return@setOnClickListener
+            val token = secretStore.token() ?: return@setOnClickListener
+            if (scope !in secretStore.appScopes()) {
+                feedback.text = "Reconnect to enable write access for this change."
+                return@setOnClickListener
+            }
+            save.isEnabled = false
+            close.isEnabled = false
+            dialog.setCancelable(false)
+            feedback.text = "Saving…"
+            lifecycleScope.launch {
+                try {
+                    val result = submit(site, token)
+                    if (isCurrentConnection(site, token)) onSaved(result)
+                    dialog.dismiss()
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    feedback.text = when (failure) {
+                        is IllegalArgumentException -> failure.message ?: "Check the form."
+                        is AppApiNetworkException -> "Could not confirm the save. Check Swim Log before retrying."
+                        else -> "Swim Log rejected the request. Check permissions, dates, and whether the item is locked. For bulk changes, check the calendar before retrying."
+                    }
+                } finally {
+                    if (dialog.isShowing) {
+                        save.isEnabled = true
+                        close.isEnabled = true
+                        dialog.setCancelable(true)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showBatchPlanning(source: LocalDate, planId: Long? = null) {
+        val today = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+        val repeat = planId != null
+        val thisWeek = CalendarDateRanges.startOfWeek(today, configuredWeekStart)
+        var target = if (repeat) minOf(source.plusDays(366), maxOf(today, source.plusWeeks(1)))
+            else maxOf(thisWeek, source).plusWeeks(1)
+        val dateButton = planningDateButton(target) {
+            target = if (repeat) it else CalendarDateRanges.startOfWeek(it, configuredWeekStart)
+        }
+        val days = (0..6).map { index ->
+            CheckBox(this).apply {
+                text = DayOfWeek.of(if (index == 0) 7 else index).getDisplayName(TextStyle.FULL, Locale.getDefault())
+                isChecked = source.dayOfWeek.value % 7 == index
+            }
+        }
+        var submittedTarget = target
+        val fields = card().apply {
+            addView(body(if (repeat) "Repeat on selected weekdays through the end date." else
+                "Copy plans from $source through ${source.plusDays(6)}. Choose a date in the destination week."))
+            addView(dateButton)
+            if (repeat) days.forEach { addView(it) }
+        }
+        planningForm(if (repeat) "Repeat plan" else "Duplicate calendar week", fields, { site, token ->
+            submittedTarget = target
+            if (repeat) {
+                val selected = days.indices.filter { days[it].isChecked }
+                require(selected.isNotEmpty()) { "Select at least one weekday." }
+                require(target >= maxOf(today, source) && target <= source.plusDays(366)) {
+                    "Choose an end date within 366 days of the source plan."
+                }
+                appApi.postJson(site, token, "planned-workouts/$planId/recurrence",
+                    """{"weekdays":$selected,"end_date":"$target"}""")
+            } else {
+                require(target != source && target.plusDays(6) >= today) { "Choose a different current or future week." }
+                appApi.postJson(site, token, "planned-workouts/duplicate-week",
+                    """{"source_start":"$source","target_start":"$target"}""")
+            }
+        }) { raw ->
+            val rows = Json.parseToJsonElement(raw).jsonObject.getValue("planned_workouts").jsonArray
+            if (!repeat) selectedCalendarDate = submittedTarget
+            val message = if (rows.isEmpty()) "No plans were created." else "Created ${rows.size} planned workouts."
+            finishPlannedWorkoutChange(message)
+            android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun previewSwimPlan(id: Long) {
+        if ("planning:write" !in secretStore.appScopes()) {
+            startAuthorizationForScope("planning:write")
+            return
+        }
+        val route = "planned-workouts/from-swim/$id"
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val loading = AlertDialog.Builder(this).setMessage("Loading swim sets…").setNegativeButton("Close", null).show()
+        lifecycleScope.launch {
+            try {
+                val raw = appApi.get(site, token, route)
+                if (!loading.isShowing || !isCurrentConnection(site, token)) return@launch
+                val preview = Json.parseToJsonElement(raw).jsonObject
+                val hash = preview.getValue("hash").jsonPrimitive.content
+                val prescription = StructuredPrescriptions.preview(preview)
+                val name = EditText(this@MainActivity).apply { setText(prescription.title); hint = "Plan title" }
+                var date = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+                val fields = card().apply {
+                    addView(name)
+                    addView(planningDateButton(date) { date = it })
+                    preview["warnings"]?.jsonArray.orEmpty().forEach { addView(body(it.jsonPrimitive.content)) }
+                    prescription.lines.forEach { addView(body(it)) }
+                }
+                loading.dismiss()
+                var submittedDate = date
+                planningForm("Create plan with swim sets", fields, { origin, accessToken ->
+                    require(name.text.isNotBlank()) { "Enter a title." }
+                    require(date >= LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())) { "Choose today or a future date." }
+                    require(origin == site && accessToken == token) { "The Swim Log connection changed. Reopen the preview." }
+                    submittedDate = date
+                    val payload = JsonObject(mapOf("title" to JsonPrimitive(name.text.toString().trim()),
+                        "source_hash" to JsonPrimitive(hash), "planned_date" to JsonPrimitive(date.toString())))
+                    appApi.postJson(origin, accessToken, route, payload.toString())
+                }) {
+                    selectedCalendarDate = submittedDate
+                    closeWorkoutDetails()
+                    showScreen(Tab.CALENDAR)
+                    finishPlannedWorkoutChange("Plan and prescription created.")
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (loading.isShowing && isCurrentConnection(site, token)) {
+                    AlertDialog.Builder(this@MainActivity).setTitle("Swim sets unavailable")
+                        .setMessage("Check the connection and server version. Conversion requires recorded pool lengths or laps with distance and stroke. You can still create a plan from the swim summary.")
+                        .setPositiveButton("Close", null).show()
+                }
+            } finally {
+                loading.dismiss()
+            }
+        }
+    }
+
+    private fun showPrescriptionLibrary(filter: String = "active") {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val canWrite = "planning:write" in secretStore.appScopes()
+        val fields = card()
+        val dialog = AlertDialog.Builder(this).setTitle("Prescription library")
+            .setView(ScrollView(this).apply { addView(fields) })
+            .setNegativeButton("Close", null).show()
+        fields.addView(actionButton(if (filter == "hidden") "Show active prescriptions" else "Show hidden prescriptions") {
+            dialog.dismiss()
+            showPrescriptionLibrary(if (filter == "hidden") "active" else "hidden")
+        })
+        if (canWrite && filter == "active") {
+            fields.addView(actionButton("Create prescription") { dialog.dismiss(); editPrescription(null) })
+            fields.addView(actionButton("Import PDF plan") {
+                AlertDialog.Builder(this).setTitle("Import PDF plan")
+                    .setMessage("Choose a PDF with selectable text that you have permission to import. You will review each workout before saving.")
+                    .setNegativeButton("Cancel", null).setPositiveButton("Choose PDF") { _, _ ->
+                        if (isCurrentConnection(site, token)) {
+                            dialog.dismiss()
+                            pendingPdfImport = PdfImportAccount(site, token)
+                            trainingPdfPicker.launch("application/pdf")
+                        }
+                    }.show()
+            })
+        }
+        val status = body("Loading prescriptions…")
+        fields.addView(status)
+        lifecycleScope.launch {
+            try {
+                val items = StructuredPrescriptions.library(appApi.get(site, token, "structured-workouts?filter=$filter"))
+                if (!dialog.isShowing || !isCurrentConnection(site, token)) return@launch
+                status.text = if (items.isEmpty()) "No $filter prescriptions." else ""
+                items.forEach { item ->
+                    fields.addView(actionButton(item.title) {
+                        if (isCurrentConnection(site, token)) {
+                            dialog.dismiss()
+                            showLibraryPrescription(item, filter)
+                        }
+                    })
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (dialog.isShowing) status.text = "Could not load prescriptions. Reopen the library to retry."
+            }
+        }
+    }
+
+    private fun showLibraryPrescription(item: StructuredPrescription, filter: String) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val fields = card()
+        val dialog = AlertDialog.Builder(this).setTitle(item.title)
+            .setView(ScrollView(this).apply { addView(fields) })
+            .setNegativeButton("Back") { _, _ -> showPrescriptionLibrary(filter) }.show()
+        if (item.hidden) fields.addView(body("Hidden"))
+        if (item.locked) fields.addView(body("Locked by recorded workout history"))
+        listOf("fit", "pdf", "txt").forEach { format ->
+            fields.addView(actionButton("Export ${if (format == "txt") "text" else format.uppercase(Locale.ROOT)}") {
+                if (isCurrentConnection(site, token)) exportPrescription(item.id, format)
+            })
+        }
+        if ("planning:write" in secretStore.appScopes()) {
+            if (!item.locked) fields.addView(actionButton("Edit prescription") { dialog.dismiss(); editPrescription(null, item) })
+            fun lifecycleAction(action: String, label: String, explanation: String) {
+                fields.addView(actionButton(label) {
+                    dialog.dismiss()
+                    planningForm(label, card().apply { addView(body(explanation)) }, { origin, accessToken ->
+                        require(origin == site && accessToken == token) { "The Swim Log connection changed. Reopen the library." }
+                        appApi.postJson(origin, accessToken, "structured-workouts/${item.id}/lifecycle",
+                            JsonObject(mapOf("action" to JsonPrimitive(action))).toString())
+                    }) { showPrescriptionLibrary(filter) }
+                })
+            }
+            if (item.hidden) lifecycleAction("unhide", "Restore to active library", "The prescription will appear in the active library.")
+            else lifecycleAction("hide", "Hide prescription", "The prescription will move to the hidden library. Existing workout links are kept.")
+            if (!item.locked) lifecycleAction("delete", "Delete prescription", "This permanently deletes the prescription if it has no workout or plan links.")
+        }
+        item.lines.forEach { fields.addView(body(it)) }
+    }
+
+    private fun exportPrescription(id: Long, format: String) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val loading = AlertDialog.Builder(this).setMessage("Preparing export…").setNegativeButton("Cancel", null).show()
+        lifecycleScope.launch {
+            try {
+                val result = Json.parseToJsonElement(appApi.get(site, token, "structured-workouts/$id/export/$format")).jsonObject
+                val mime = when (format) {
+                    "pdf" -> "application/pdf"
+                    "txt" -> "text/plain"
+                    else -> "application/octet-stream"
+                }
+                val bytes = android.util.Base64.decode(result.getValue("content").jsonPrimitive.content, android.util.Base64.DEFAULT)
+                if (!loading.isShowing || !isCurrentConnection(site, token)) return@launch
+                loading.dismiss()
+                pendingPrescriptionExport = PrescriptionExport(PdfImportAccount(site, token), bytes)
+                prescriptionExportPicker.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = mime
+                    putExtra(Intent.EXTRA_TITLE, "swim-workout-$id.$format")
+                })
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (loading.isShowing && isCurrentConnection(site, token)) {
+                    AlertDialog.Builder(this@MainActivity).setMessage("Swim Log could not prepare this export. Check the connection and whether this prescription supports the selected format.")
+                        .setPositiveButton("Close", null).show()
+                }
+            } finally {
+                loading.dismiss()
+            }
+        }
+    }
+
+    private fun uploadTrainingPdf(uri: Uri, account: PdfImportAccount) {
+        val loading = AlertDialog.Builder(this).setMessage("Reading PDF plan…").setNegativeButton("Cancel", null).show()
+        lifecycleScope.launch {
+            try {
+                val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val limit = 10 * 1024 * 1024
+                    requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                        val output = java.io.ByteArrayOutputStream()
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            require(output.size() + count <= limit) { "Choose a PDF no larger than 10 MB." }
+                            output.write(buffer, 0, count)
+                        }
+                        output.toByteArray()
+                    }
+                }
+                if (!loading.isShowing || !isCurrentConnection(account.site, account.token)) return@launch
+                val raw = appApi.previewTrainingPdf(account.site, account.token, bytes)
+                if (!loading.isShowing || !isCurrentConnection(account.site, account.token)) return@launch
+                val preview = Json.parseToJsonElement(raw).jsonObject
+                require(preview.getValue("workouts").jsonArray.isNotEmpty()) {
+                    "Swim Log could not identify any workouts. Use a PDF with recognizable workout headings."
+                }
+                loading.dismiss()
+                reviewTrainingPdf(preview, account)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (isCurrentConnection(account.site, account.token)) {
+                    AlertDialog.Builder(this@MainActivity).setTitle("Could not preview PDF")
+                        .setMessage(if (failure is IllegalArgumentException) failure.message
+                            else "Check the connection and use a PDF with selectable workout text under 10 MB. Scanned PDFs require OCR.")
+                        .setPositiveButton("Close") { _, _ -> showPrescriptionLibrary() }.show()
+                }
+            } finally {
+                loading.dismiss()
+            }
+        }
+    }
+
+    private fun reviewTrainingPdf(preview: JsonObject, account: PdfImportAccount) {
+        val previewToken = preview.getValue("preview_token").jsonPrimitive.content
+        val candidates = preview.getValue("workouts").jsonArray.map { it.jsonObject }
+        val reviews = linkedMapOf<String, JsonObject>()
+        val selections = linkedMapOf<String, CheckBox>()
+        val name = EditText(this).apply { hint = "Training plan name"; setSingleLine(true) }
+        val fields = card().apply { addView(name) }
+        candidates.forEach { candidate ->
+            val sequence = candidate.getValue("sequence").jsonPrimitive.content
+            val heading = candidate["heading"]?.jsonPrimitive?.content ?: "Workout $sequence"
+            val selection = CheckBox(this).apply { text = "Include $heading"; isEnabled = false }
+            selections[sequence] = selection
+            fields.addView(selection)
+            fields.addView(actionButton("Review workout $sequence") {
+                reviewPdfCandidate(candidate, reviews[sequence]) { review ->
+                    reviews[sequence] = review
+                    selection.isEnabled = true
+                    selection.isChecked = true
+                }
+            })
+        }
+        planningForm("Review and import PDF plan", fields, { site, token ->
+            require(site == account.site && token == account.token) { "The Swim Log connection changed. Upload the PDF again." }
+            val selected = selections.filterValues { it.isChecked }.keys
+            val title = name.text.toString().trim()
+            require(title.isNotEmpty()) { "Enter a training plan name." }
+            require(selected.isNotEmpty()) { "Review and select at least one workout." }
+            val payload = JsonObject(mapOf(
+                "preview_token" to JsonPrimitive(previewToken),
+                "name" to JsonPrimitive(title),
+                "selected" to kotlinx.serialization.json.JsonArray(selected.map { JsonPrimitive(it.toInt()) }),
+                "reviews" to JsonObject(reviews.filterKeys { it in selected }),
+            ))
+            try {
+                appApi.postJson(site, token, "structured-workouts/pdf/import", payload.toString())
+            } catch (failure: AppApiRequestException) {
+                throw when (failure.status) {
+                    400 -> IllegalArgumentException("Check that each reviewed distance and unit matches its edited prescription.")
+                    404 -> IllegalArgumentException("The preview expired. Upload the PDF again.")
+                    409 -> IllegalArgumentException("This PDF has already been imported.")
+                    else -> failure
+                }
+            }
+        }) {
+            android.widget.Toast.makeText(this, "PDF plan imported into the prescription library.", android.widget.Toast.LENGTH_LONG).show()
+            showPrescriptionLibrary()
+        }
+    }
+
+    private fun reviewPdfCandidate(candidate: JsonObject, previous: JsonObject?, onReviewed: (JsonObject) -> Unit) {
+        val assessment = candidate.getValue("review").jsonObject
+        val original = candidate["document"] as? JsonObject
+        val edited = previous?.get("document")?.jsonPrimitive?.content?.let { Json.parseToJsonElement(it).jsonObject }
+        val editor = StructuredPrescriptionEditor(this, edited ?: original, dashboard?.units?.swimCourse ?: "m")
+        val total = EditText(this).apply {
+            hint = "Reviewed total distance"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText(previous?.get("total")?.jsonPrimitive?.content.orEmpty())
+        }
+        val fields = card().apply {
+            val stated = assessment["stated"] as? JsonObject
+            stated?.let { addView(body("PDF total: ${it["distance"]} ${it["unit"]?.jsonPrimitive?.content}")) }
+            (assessment["calculated"] as? JsonPrimitive)?.takeUnless { it is kotlinx.serialization.json.JsonNull }?.let {
+                addView(body("Parsed total: $it ${assessment["unit"]?.jsonPrimitive?.content}"))
+            }
+            assessment["flags"]?.jsonArray.orEmpty().forEach { addView(body(it.jsonPrimitive.content)) }
+            addView(title("Original PDF text"))
+            candidate["source_lines"]?.jsonArray.orEmpty().forEach { addView(body(it.jsonPrimitive.content)) }
+            addView(title("Reviewed prescription"))
+            addView(editor.view)
+            addView(total)
+        }
+        val feedback = body("")
+        fields.addView(feedback)
+        val dialog = AlertDialog.Builder(this).setTitle("Review workout")
+            .setView(ScrollView(this).apply { addView(fields) })
+            .setNegativeButton("Back", null).setPositiveButton("Confirm review", null).show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            try {
+                val distance = total.text.toString().trim().replace(',', '.')
+                require(Regex("[0-9]+(?:[.][0-9]{1,3})?").matches(distance) &&
+                    (distance.toDoubleOrNull() ?: 0.0) > 0) { "Enter a positive total with up to three decimal places." }
+                val document = editor.document()
+                require(kotlin.math.abs(StructuredPrescriptions.distance(document) - distance.toDouble()) <= 0.001) {
+                    "The reviewed total must match the distance of the edited prescription."
+                }
+                onReviewed(JsonObject(mapOf(
+                    "document" to JsonPrimitive(document.toString()),
+                    "reviewed" to JsonPrimitive("1"),
+                    "total" to JsonPrimitive(distance),
+                    "unit" to document.getValue("unit"),
+                )))
+                dialog.dismiss()
+            } catch (failure: IllegalArgumentException) {
+                feedback.text = failure.message ?: "Check the prescription and total."
+            }
+        }
+    }
+
+    private fun editPrescription(plan: PlannedWorkoutRecord?, item: StructuredPrescription? = null) {
+        if (item?.locked == true) return
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val editor = StructuredPrescriptionEditor(this, item?.document, dashboard?.units?.swimCourse ?: "m")
+        val name = EditText(this).apply { hint = "Prescription title"; setText(item?.title.orEmpty()) }
+        val fields = card().apply {
+            addView(name)
+            addView(editor.view)
+        }
+        planningForm(if (item == null) "Create prescription" else "Edit prescription", fields, { origin, accessToken ->
+            require(origin == site && accessToken == token) { "The Swim Log connection changed. Reopen the editor." }
+            val title = name.text.toString().trim()
+            require(title.isNotEmpty()) { "Enter a prescription title." }
+            val payload = JsonObject(mapOf("title" to JsonPrimitive(title), "document" to editor.document())).toString()
+            if (item == null) appApi.postJson(origin, accessToken, "structured-workouts", payload)
+            else appApi.patchJson(origin, accessToken, "structured-workouts/${item.id}", payload)
+        }) {
+            if (plan == null) showPrescriptionLibrary(if (item?.hidden == true) "hidden" else "active")
+            else showPrescription(plan, choose = true)
+        }
+    }
+
     private fun showPrescription(plan: PlannedWorkoutRecord, choose: Boolean = false) {
         val site = secretStore.endpoint() ?: return
         val token = secretStore.token() ?: return
@@ -2444,8 +3324,18 @@ class MainActivity : ComponentActivity() {
                     val items = StructuredPrescriptions.library(appApi.get(site, token, "structured-workouts?filter=active"))
                     if (!dialog.isShowing || !isCurrentConnection(site, token)) return@launch
                     feedback.text = if (items.isEmpty()) "There are no active prescriptions in your Swim Log library." else ""
-                    if (canWrite) items.forEach { item ->
-                        content.addView(actionButton(item.title) { confirmChange(item) })
+                    if (canWrite) {
+                        content.addView(actionButton("Create prescription") {
+                            dialog.dismiss()
+                            editPrescription(plan)
+                        })
+                        items.forEach { item ->
+                            content.addView(actionButton("Link ${item.title}") { confirmChange(item) })
+                            if (!item.locked) content.addView(outlinedButton("Edit ${item.title}") {
+                                dialog.dismiss()
+                                editPrescription(plan, item)
+                            })
+                        }
                     }
                 } else {
                     val linked = StructuredPrescriptions.linked(appApi.get(site, token, route))
