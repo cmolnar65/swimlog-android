@@ -48,6 +48,8 @@ import com.cmolnar65.swimlog.account.AppApiNetworkException
 import com.cmolnar65.swimlog.account.AppApiRequestException
 import com.cmolnar65.swimlog.account.AppAuthorizationCallback
 import com.cmolnar65.swimlog.account.CalendarData
+import com.cmolnar65.swimlog.account.CalendarPlanComparison
+import com.cmolnar65.swimlog.account.CalendarPeriodSummary
 import com.cmolnar65.swimlog.account.CalendarDateRange
 import com.cmolnar65.swimlog.account.CalendarDateRanges
 import com.cmolnar65.swimlog.account.CalendarResponseParser
@@ -950,6 +952,9 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        if ("workouts:write" in secretStore.appScopes()) {
+            page.addView(outlinedButton("Review pending uploads") { showPendingUploadReviews() }, cardParams())
+        }
         val upload = card()
         upload.addView(sectionLabel("WORKOUT FILE"))
         upload.addView(title("Upload a workout to Swim Log"))
@@ -1256,6 +1261,24 @@ class MainActivity : ComponentActivity() {
             page.addView(loading, cardParams())
         } else {
             page.addView(calendarGrid(visibleData, range, date), cardParams())
+            val month = if (calendarMonthMode) YearMonth.from(date) else null
+            val totals = if (month != null) {
+                visibleData.monthTotals?.takeIf { it.start == month.atDay(1).toString() }
+            } else visibleData.weeks.firstOrNull {
+                it.start == range.start.toString() && it.end == range.endInclusive.toString()
+            }
+            if (totals != null) {
+                page.addView(calendarTotalsCard(totals, month, info.units), cardParams())
+            } else if (month != null) {
+                page.addView(card().apply {
+                    addView(sectionLabel("MONTHLY SWIM TOTALS"))
+                    if (calendarLoadingRange == range) addView(body("Loading monthly totals…"))
+                    else {
+                        addView(body("Monthly totals are unavailable."))
+                        addView(outlinedButton("Retry monthly totals") { loadCalendar(range, force = true) })
+                    }
+                }, cardParams())
+            }
             page.addView(selectedDateDetails(visibleData, date))
             if (secretStore.hasManualHealthScope()) loadManualHealthMeasurements(range)
         }
@@ -1283,6 +1306,13 @@ class MainActivity : ComponentActivity() {
                 page.addView(loading, cardParams())
                 if (!dashboardLoading && statusText.isBlank()) loadDashboard()
             } else {
+                if ("workouts:write" in secretStore.appScopes()) {
+                    page.addView(actionButton("Log a workout") { chooseManualWorkout() }, cardParams())
+                    page.addView(outlinedButton("Review pending uploads") { showPendingUploadReviews() }, cardParams())
+                }
+                if ("reconciliation:read" in secretStore.appScopes()) {
+                    page.addView(outlinedButton("Review possible duplicates") { showDuplicateReviews() }, cardParams())
+                }
                 val filters = workoutFilters ?: WorkoutFilters.default(LocalDate.now(info.zone)).also { workoutFilters = it }
                 page.addView(card().apply {
                     addView(horizontal {
@@ -1621,6 +1651,9 @@ class MainActivity : ComponentActivity() {
             "Heart-rate zones" to { showWorkoutZones(workout.id) },
             "Workout photos" to { showWorkoutPhotos(workout.id) },
         )
+        actions["View route"] = { showSavedWorkoutRoute(workout.id) }
+        if ("imports:read" in secretStore.appScopes()) actions["Source history"] = { showRecordedWorkoutSources(workout.id) }
+        actions["Linked plan and prescription"] = { showRecordedWorkoutAssociations(workout.id) }
         val canEdit = "workouts:write" in secretStore.appScopes()
         if (canEdit) {
             actions["Edit location"] = { loadWorkoutLocations(workout) }
@@ -1655,6 +1688,122 @@ class MainActivity : ComponentActivity() {
                 }
                 menu.show()
             }
+        }
+    }
+
+    private fun showSavedWorkoutRoute(id: Long) {
+        if ("location:read" !in secretStore.appScopes()) {
+            AlertDialog.Builder(this).setTitle("Route access required")
+                .setMessage("Reconnect and select precise workout routes during authorization. Reconnecting replaces the app token. You may need to re-enable optional permissions.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Reconnect") { _, _ -> startAuthorizationForScope(null) }.show()
+            return
+        }
+        readOwnerObject("workouts/$id/route", "Workout route") { data, _, _ ->
+            val rows = data.getValue("points").jsonArray
+            val segments = mutableListOf<MutableList<WorkoutRouteView.Point>>()
+            var previousSequence: Long? = null
+            for (value in rows) {
+                val row = value.jsonObject
+                val latitude = row.textValue("latitude")?.toDoubleOrNull() ?: continue
+                val longitude = row.textValue("longitude")?.toDoubleOrNull() ?: continue
+                if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0) continue
+                val sequence = row.textValue("sequence_no")?.toLongOrNull()
+                val previous = previousSequence
+                if (segments.isEmpty() || (sequence != null && previous != null && sequence != previous + 1)) {
+                    segments.add(mutableListOf())
+                }
+                segments.last().add(WorkoutRouteView.Point(latitude, longitude))
+                previousSequence = sequence
+            }
+            val fields = card().apply {
+                if (segments.none { it.size >= 2 }) {
+                    addView(body("This workout has no usable saved route."))
+                } else {
+                    addView(WorkoutRouteView(this@MainActivity, segments), LinearLayout.LayoutParams(-1, dp(280)))
+                    addView(body("Green marks the start. Dark blue marks the finish."))
+                }
+            }
+            AlertDialog.Builder(this).setTitle("Workout route").setView(fields).setPositiveButton("Close", null).show()
+        }
+    }
+
+    private fun showRecordedWorkoutSources(id: Long) {
+        readOwnerObject("workouts/$id/source-history", "Source history") { data, _, _ ->
+            val sources = data.getValue("sources").jsonArray
+            val fields = card().apply {
+                data.textValue("workout_source")?.let {
+                    addView(body("Workout source: ${it.replace('_', ' ')}"))
+                }
+                if (sources.isEmpty()) addView(body("No file import records are attached to this workout."))
+                sources.forEach { value ->
+                    val source = value.jsonObject
+                    addView(title(source.textValue("type").orEmpty().uppercase(Locale.ROOT)))
+                    addView(body(listOfNotNull(source.textValue("imported_at"),
+                        source.textValue("status")?.replace('_', ' '),
+                        "Authoritative source".takeIf { source.textValue("authoritative") == "true" },
+                    ).joinToString(" · ")))
+                }
+            }
+            AlertDialog.Builder(this).setTitle("Source history")
+                .setView(ScrollView(this).apply { addView(fields) }).setPositiveButton("Close", null).show()
+        }
+    }
+
+    private fun showRecordedWorkoutAssociations(id: Long) {
+        val route = "workouts/$id/associations"
+        readOwnerObject(route, "Linked workout records") { data, site, token ->
+            val plan = data["plan"] as? JsonObject
+            val linked = data["structure"] as? JsonObject
+            val fields = card()
+            val dialog = AlertDialog.Builder(this).setTitle("Linked workout records")
+                .setView(ScrollView(this).apply { addView(fields) }).setPositiveButton("Close", null).show()
+            if (plan == null) {
+                fields.addView(body("This workout has no matched plan."))
+                return@readOwnerObject
+            }
+            val planId = plan.getValue("id").jsonPrimitive.content.toLong()
+            fields.addView(actionButton("Plan: ${plan.textValue("title").orEmpty()}") {
+                dialog.dismiss()
+                if (isCurrentConnection(site, token)) loadPlannedWorkoutDetails(planId)
+            })
+            linked?.let { structure ->
+                fields.addView(actionButton("Prescription: ${structure.textValue("title").orEmpty()}") {
+                    if (isCurrentConnection(site, token)) {
+                        val structureId = structure.getValue("id").jsonPrimitive.content.toLong()
+                        readOwnerObject("structured-workouts/$structureId", "Linked prescription") { item, _, _ ->
+                            val prescription = StructuredPrescriptions.preview(item)
+                            val content = card().apply { prescription.lines.forEach { addView(body(it)) } }
+                            AlertDialog.Builder(this).setTitle(prescription.title)
+                                .setView(ScrollView(this).apply { addView(content) }).setPositiveButton("Close", null).show()
+                        }
+                    }
+                })
+            }
+            if ("planning:write" !in secretStore.appScopes()) return@readOwnerObject
+            fun removeLink(kind: String, label: String, explanation: String) {
+                fields.addView(outlinedButton(label) {
+                    dialog.dismiss()
+                    planningForm(label, card().apply { addView(body(explanation)) }, submitLabel = "Remove link", submit = { origin, accessToken ->
+                        require(origin == site && accessToken == token) { "The account changed. Reopen the workout." }
+                        val payload = mutableMapOf("kind" to JsonPrimitive(kind), "plan_id" to JsonPrimitive(planId))
+                        if (kind == "structure") payload["structure_id"] = JsonPrimitive(
+                            checkNotNull(linked).getValue("id").jsonPrimitive.content.toLong(),
+                        )
+                        try {
+                            appApi.postJson(site, token, route, JsonObject(payload).toString())
+                        } catch (failure: AppApiRequestException) {
+                            if (failure.status == 409) throw IllegalArgumentException("This link changed. Reopen the workout to refresh.")
+                            throw failure
+                        }
+                    }) {
+                        finishPlannedWorkoutChange("Workout link removed.")
+                        showRecordedWorkoutAssociations(id)
+                    }
+                })
+            }
+            removeLink("plan", "Remove workout match", "The recorded workout is kept and the matched plan returns to Planned.")
+            if (linked != null) removeLink("structure", "Remove prescription link", "The prescription stays in the library. The workout match and recorded history are kept.")
         }
     }
 
@@ -2028,6 +2177,37 @@ class MainActivity : ComponentActivity() {
         renderCalendar()
     }
 
+    private fun calendarTotalsCard(period: CalendarPeriodSummary, month: YearMonth?, units: DisplayUnits): View = card().apply {
+        val formatter = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
+        fun displayDate(value: String) = runCatching { LocalDate.parse(value).format(formatter) }.getOrDefault(value)
+        fun totals(count: Int, distance: Double, time: Long): String = buildList {
+            add("$count ${if (count == 1) "swim" else "swims"}")
+            if (distance > 0) add(UnitFormatter.swim(distance, units.swimCourse, units.showSecondary))
+            if (time > 0) add(durationLabel(time))
+        }.joinToString(" · ")
+        addView(sectionLabel(if (month == null) "WEEKLY SWIM TOTALS" else "MONTHLY SWIM TOTALS"))
+        addView(title(month?.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault()))
+            ?: "${displayDate(period.start)} – ${displayDate(period.end)}"))
+        addView(body("Recorded: ${totals(period.recordedCount, period.recordedDistance, period.recordedTimeMs)}"))
+        addView(body("Planned: ${totals(period.plannedCount, period.plannedDistance, period.plannedTimeMs)}"))
+        if (period.plannedCount > 0) addView(body("${period.completedCount} of ${period.plannedCount} plans completed"))
+        if (period.land.isNotEmpty()) {
+            addView(sectionLabel("RECORDED LAND ACTIVITIES"))
+            val activities = period.land.filterValues { it.count > 0 }
+            if (activities.isEmpty()) addView(body("No land activities in this period."))
+            activities.forEach { (type, total) ->
+                val parts = mutableListOf("${total.count} ${if (total.count == 1) "workout" else "workouts"}")
+                if (total.distanceSamples > 0) {
+                    parts += UnitFormatter.planned(total.distanceMeters, type, units)
+                    if (total.distanceSamples < total.count) parts += "distance from ${total.distanceSamples} of ${total.count}"
+                } else parts += "distance unavailable"
+                addView(body("${activityLabel(type)}: ${parts.joinToString(" · ")}"))
+            }
+        } else if (landActivitiesAvailable) {
+            addView(body("Land activity totals are unavailable from this calendar response."))
+        }
+    }
+
     private fun calendarGrid(data: CalendarData, range: CalendarDateRange, selectedDate: LocalDate): View = card().apply {
         val weekdays = (0..6).map { configuredWeekStart.plus(it.toLong()) }
         val weekdayRow = LinearLayout(this@MainActivity).apply {
@@ -2066,6 +2246,7 @@ class MainActivity : ComponentActivity() {
         val dayWorkouts = data.workouts.filter { it.start.toLocalDate() == date }
         val dayPlans = data.plans.filter { it.date == date }
         val dayEvents = data.events.filter { it.date == date }
+        val dayGoals = data.goals.filter { it.date == date.toString() }
         val cell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -2076,6 +2257,7 @@ class MainActivity : ComponentActivity() {
                 append(date.format(DateTimeFormatter.ofPattern("MMMM d", Locale.getDefault())))
                 if (dayWorkouts.isNotEmpty()) append(", ${dayWorkouts.size} workout${if (dayWorkouts.size == 1) "" else "s"}")
                 if (dayPlans.isNotEmpty()) append(", ${dayPlans.size} planned workout${if (dayPlans.size == 1) "" else "s"}")
+                dayGoals.forEach { append(", ${it.label}: ${it.title}") }
                 if (dayEvents.isNotEmpty()) append(", ${dayEvents.size} event${if (dayEvents.size == 1) "" else "s"}")
             }
             setOnClickListener {
@@ -2103,6 +2285,7 @@ class MainActivity : ComponentActivity() {
         if (dayWorkouts.map { workoutIcon(it.type) }.distinct().size > 2) {
             markers.addView(TextView(this).apply { text = "+"; textSize = 9f; setTextColor(BLUE) })
         }
+        if (dayGoals.isNotEmpty()) markers.addView(calendarDot(0xFF7A57C5.toInt()))
         dayPlans.map { it.status }.distinct().forEach { planStatus ->
             val color = when (planStatus) {
                 "completed" -> BLUE
@@ -2129,6 +2312,7 @@ class MainActivity : ComponentActivity() {
         addView(calendarLegendItem(R.drawable.ic_workout_run, null, "Workout"), LinearLayout.LayoutParams(0, dp(28), 1f))
         addView(calendarLegendItem(null, 0xFF32B85A.toInt(), "Planned"), LinearLayout.LayoutParams(0, dp(28), 1f))
         addView(calendarLegendItem(null, NAVY, "Event"), LinearLayout.LayoutParams(0, dp(28), 1f))
+        addView(calendarLegendItem(null, 0xFF7A57C5.toInt(), "Goal"), LinearLayout.LayoutParams(0, dp(28), 1f))
     }
 
     private fun calendarLegendItem(icon: Int?, dotColor: Int?, label: String): View = LinearLayout(this).apply {
@@ -2150,6 +2334,9 @@ class MainActivity : ComponentActivity() {
             setTextColor(NAVY)
             setPadding(dp(18), dp(10), dp(18), dp(2))
         })
+        if ("workouts:write" in secretStore.appScopes()) {
+            section.addView(outlinedButton("Log a workout") { chooseManualWorkout(date) }, cardParams())
+        }
         val workouts = data.workouts.filter { it.start.toLocalDate() == date }.sortedBy { it.start }
         val plans = data.plans.filter { it.date == date }
         val events = data.events.filter { it.date == date }
@@ -2174,7 +2361,17 @@ class MainActivity : ComponentActivity() {
                 section.addView(actionButton("Paste ${clip.title}") { pasteCalendarPlan(clip, date) }, cardParams())
             }
         }
-        if (workouts.isEmpty() && plans.isEmpty() && events.isEmpty()) {
+        val goalMarkers = data.goals.filter { it.date == date.toString() }
+        goalMarkers.forEach { marker ->
+            val progress = marker.progressPercent?.let { "${it.toInt()}% complete" }
+            val status = marker.status?.replace('_', ' ')?.replaceFirstChar(Char::uppercase)
+            section.addView(calendarEntry(R.drawable.ic_calendar_marker, "${marker.label}: ${marker.title}",
+                listOfNotNull(status, progress).joinToString(" · ")).apply {
+                isFocusable = true
+                setOnClickListener { openGoals() }
+            }, cardParams())
+        }
+        if (workouts.isEmpty() && plans.isEmpty() && events.isEmpty() && goalMarkers.isEmpty()) {
             section.addView(card().apply { addView(body("No workouts, plans, or events for this day.")) }, cardParams())
         }
         workouts.forEach { workout ->
@@ -2225,13 +2422,34 @@ class MainActivity : ComponentActivity() {
             try {
                 val raw = appApi.get(site, token, "planned-workouts/$id")
                 val plan = PlannedWorkoutScreenModels.parse(raw)
-                loading.dismiss()
-                if (isCurrentConnection(site, token)) {
-                    showPlannedWorkoutDetails(plan)
+                if (!loading.isShowing || !isCurrentConnection(site, token)) return@launch
+                val matchedId = plan.completedWorkoutId
+                val calendar = calendarData
+                var matched = matchedId?.let { workoutId -> calendar?.workouts?.firstOrNull { it.id == workoutId } }
+                val comparison = calendar?.plans?.firstOrNull { it.id == id }?.comparison
+                    ?.takeIf { it.actualWorkoutId == matchedId }
+                if (matched == null && matchedId != null) {
+                    try {
+                        val detail = Json.parseToJsonElement(appApi.get(site, token, "workouts/$matchedId")).jsonObject
+                        matched = DashboardResponseParser.parseWorkoutRows(
+                            JsonArray(listOf(detail)), dashboard?.zone ?: ZoneId.systemDefault(),
+                        ).firstOrNull { it.id == matchedId }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Plan details are still available when the recorded workout cannot be loaded.
+                    }
                 }
-            } catch (_: Exception) {
+                if (!loading.isShowing || !isCurrentConnection(site, token)) return@launch
                 loading.dismiss()
                 if (isCurrentConnection(site, token)) {
+                    showPlannedWorkoutDetails(plan, matched, comparison)
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (loading.isShowing && isCurrentConnection(site, token)) {
+                    loading.dismiss()
                     AlertDialog.Builder(this@MainActivity)
                         .setTitle("Could not load planned workout")
                         .setMessage("Check your connection and try again.")
@@ -2243,7 +2461,97 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun showPlannedWorkoutDetails(plan: PlannedWorkoutRecord) {
+    private fun plannedActualSummary(
+        plan: PlannedWorkoutRecord,
+        workout: DashboardWorkout?,
+        comparison: CalendarPlanComparison?,
+        units: DisplayUnits,
+    ): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(sectionLabel("PLANNED VS. RECORDED"))
+        val actualDistance = comparison?.actualDistance ?: workout?.distanceMeters
+        val movingMs = workout?.movingMs?.takeIf { it > 0 }
+        val actualTime = comparison?.actualTimeMs ?: movingMs ?: workout?.elapsedMs
+        val timeBasis = when (comparison?.timeBasis ?: if (movingMs != null) "moving_time" else "elapsed_time") {
+            "moving_time" -> "moving time"
+            else -> "elapsed time"
+        }
+        fun distance(value: Double?) = value?.let { UnitFormatter.planned(it, plan.type, units) } ?: "—"
+        fun duration(value: Long?) = value?.let(::durationLabel) ?: "—"
+        fun compare(label: String, planned: String?, recorded: String?, difference: String? = null) {
+            if (planned == null && recorded == null) return
+            addView(title(label))
+            addView(body("Planned: ${planned ?: "—"}\nRecorded: ${recorded ?: "—"}"))
+            difference?.let { addView(body(it)) }
+        }
+        fun timeDifference(seconds: Long, positive: String, negative: String, same: String): String = when {
+            seconds > 0 -> "${durationLabel(seconds * 1000)} $positive"
+            seconds < 0 -> "${durationLabel(-seconds * 1000)} $negative"
+            else -> same
+        }
+        val zone = dashboard?.zone ?: ZoneId.systemDefault()
+        val scheduled = plan.startTime?.let { time ->
+            runCatching { plan.date.atTime(java.time.LocalTime.parse(time)).atZone(zone) }.getOrNull()
+        }
+        val recorded = workout?.start
+        val startDifference = comparison?.startDifferenceSeconds ?: if (scheduled != null && recorded != null) {
+            java.time.Duration.between(scheduled, recorded).seconds
+        } else null
+        val clock = DateTimeFormatter.ofPattern("MMM d, yyyy · h:mm a", Locale.getDefault())
+        compare("Start time", scheduled?.format(clock), recorded?.format(clock),
+            startDifference?.let { timeDifference(it, "later", "earlier", "On schedule") })
+
+        val distanceDifference = if (plan.distanceMeters != null && actualDistance != null) {
+            val delta = actualDistance - plan.distanceMeters
+            if (kotlin.math.abs(delta) < 0.001) "Matches planned distance"
+            else "${distance(kotlin.math.abs(delta))} ${if (delta > 0) "more" else "less"} than planned"
+        } else null
+        compare("Distance", plan.distanceMeters?.let(::distance), actualDistance?.let(::distance), distanceDifference)
+        val durationDifference = if (plan.durationMs != null && actualTime != null) {
+            val delta = actualTime - plan.durationMs
+            when {
+                delta > 0 -> "${durationLabel(delta)} longer than planned"
+                delta < 0 -> "${durationLabel(-delta)} shorter than planned"
+                else -> "Matches planned duration"
+            }
+        } else null
+        compare("Duration", plan.durationMs?.let(::duration), actualTime?.let { "${duration(it)} ($timeBasis)" }, durationDifference)
+
+        if (plan.type == "pool") {
+            val recordedCourse = comparison?.actualPoolCourse ?: workout?.courseUnit
+            fun course(value: String?) = when (value?.lowercase(Locale.ROOT)) {
+                "m" -> "Meters"
+                "yd" -> "Yards"
+                else -> null
+            }
+            fun poolLength(meters: Double?, unit: String?): String? = meters?.let {
+                val yards = unit.equals("yd", ignoreCase = true)
+                val length = if (yards) it / 0.9144 else it
+                val display = java.text.NumberFormat.getNumberInstance().apply { maximumFractionDigits = 2 }.format(length)
+                "$display ${if (yards) "yd" else "m"}"
+            }
+            compare("Pool course", course(plan.poolCourse), course(recordedCourse))
+            compare("Pool length", poolLength(plan.poolLengthMeters, plan.poolCourse),
+                poolLength(comparison?.actualPoolLength ?: workout?.poolLengthMeters, recordedCourse))
+        }
+        fun stroke(value: String?) = when (value?.trim()?.uppercase(Locale.ROOT)) {
+            "FR", "FREE", "FREESTYLE" -> "Freestyle"
+            "BR", "BREASTSTROKE" -> "Breaststroke"
+            "BK", "BACK", "BACKSTROKE" -> "Backstroke"
+            "BU", "FL", "FLY", "BUTTERFLY" -> "Butterfly"
+            "MX", "MIXED" -> "Mixed"
+            "IM", "MEDLEY", "INDIVIDUAL MEDLEY" -> "Individual medley"
+            else -> null
+        }
+        compare("Primary stroke", stroke(plan.primaryStroke), stroke(comparison?.actualStroke ?: workout?.primaryStroke))
+        if (comparison == null && workout == null) addView(body("Recorded workout details are unavailable."))
+    }
+
+    private fun showPlannedWorkoutDetails(
+        plan: PlannedWorkoutRecord,
+        matched: DashboardWorkout?,
+        comparison: CalendarPlanComparison?,
+    ) {
         val units = dashboard?.units ?: DisplayUnits()
         var detailDialog: AlertDialog? = null
         val details = LinearLayout(this).apply {
@@ -2269,7 +2577,8 @@ class MainActivity : ComponentActivity() {
             })
             plan.completedWorkoutId?.let { workoutId ->
                 addView(body("Matched to recorded workout #$workoutId"))
-                calendarData?.workouts?.firstOrNull { it.id == workoutId }?.let { workout ->
+                addView(plannedActualSummary(plan, matched, comparison, units))
+                matched?.let { workout ->
                     addView(actionButton("View recorded workout") {
                         detailDialog?.dismiss()
                         openWorkoutDetails(workout)
@@ -2523,6 +2832,323 @@ class MainActivity : ComponentActivity() {
                     cancel.isEnabled = true
                     dialog.setCancelable(true)
                 }
+            }
+        }
+    }
+
+    private fun chooseManualWorkout(date: LocalDate = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())) {
+        val types = listOf("pool") + if (landActivitiesAvailable)
+            listOf("running", "walking", "cycling", "hiking", "indoor_rowing") else emptyList()
+        AlertDialog.Builder(this).setTitle("Log a workout")
+            .setItems(types.map(::activityLabel).toTypedArray()) { _, index ->
+                if (types[index] == "pool") createManualPoolWorkout(date)
+                else createManualLandWorkout(types[index], date)
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun createManualPoolWorkout(date: LocalDate) {
+        readOwnerObject("locations", "Log pool workout") { data, site, token ->
+            val courses = data.getValue("locations").jsonArray.map { it.jsonObject }
+            val unit = dashboard?.units?.swimCourse ?: "m"
+            val clock = java.time.LocalTime.now(dashboard?.zone ?: ZoneId.systemDefault())
+                .format(DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT))
+            val source = JsonObject(mapOf(
+                "workout" to JsonObject(mapOf(
+                    "workout_start" to JsonPrimitive("$date $clock"),
+                    "pool_length_unit" to JsonPrimitive(unit),
+                )),
+                "segments" to JsonArray(emptyList()),
+            ))
+            val editor = ManualPoolWorkoutEditor(this, source)
+            val location = Spinner(this).apply {
+                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                    listOf("No location") + courses.map { it.textValue("name").orEmpty() })
+            }
+            val notes = EditText(this).apply { hint = "Workout notes (optional)"; minLines = 2 }
+            val fields = card().apply {
+                addView(body("Location"))
+                addView(location)
+                addView(notes)
+                addView(editor.view)
+            }
+            planningForm("Log pool workout", fields, scope = "workouts:write", submit = { origin, accessToken ->
+                require(origin == site && accessToken == token) { "The account changed. Reopen the editor." }
+                val metadata = JsonObject(mapOf("location_id" to (courses.getOrNull(location.selectedItemPosition - 1)?.get("id") ?: JsonNull),
+                    "notes" to JsonPrimitive(notes.text.toString())))
+                appApi.postJson(site, token, "workouts", editor.document(metadata).toString())
+            }, onSaved = ::manualWorkoutCreated)
+        }
+    }
+
+    private fun createManualLandWorkout(type: String, initialDate: LocalDate) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        var date = initialDate
+        val clock = EditText(this).apply {
+            hint = "Start time HH:MM"
+            setText(java.time.LocalTime.now(dashboard?.zone ?: ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)))
+        }
+        fun numberInput(label: String) = EditText(this).apply {
+            hint = label
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        val distance = numberInput("Distance (optional)")
+        val duration = numberInput("Duration in minutes (optional)")
+        val units = listOf("m", "km", "mi")
+        val unit = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, units)
+            val preferences = dashboard?.units ?: DisplayUnits()
+            setSelection(units.indexOf(UnitFormatter.workoutUnit(type, preferences)).coerceAtLeast(0))
+        }
+        val fields = card().apply {
+            addView(planningDateButton(date) { date = it })
+            addView(clock)
+            addView(distance)
+            addView(unit)
+            addView(duration)
+        }
+        planningForm("Log ${activityLabel(type).lowercase(Locale.ROOT)}", fields, scope = "workouts:write", submit = { origin, accessToken ->
+            require(origin == site && accessToken == token) { "The account changed. Reopen the editor." }
+            val time = clock.text.toString().trim()
+            require(Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]").matches(time)) { "Enter the local start time as HH:MM." }
+            fun optional(input: EditText, label: String): String {
+                val value = input.text.toString().trim().replace(',', '.')
+                require(value.isEmpty() || value.toDoubleOrNull()?.let { it.isFinite() && it in 0.0..1_000_000.0 } == true) {
+                    "Enter a valid $label."
+                }
+                return value
+            }
+            val payload = JsonObject(mapOf(
+                "activity" to JsonPrimitive(type), "start" to JsonPrimitive("${date}T$time"),
+                "distance" to JsonPrimitive(optional(distance, "distance")), "distance_unit" to JsonPrimitive(unit.selectedItem.toString()),
+                "duration_minutes" to JsonPrimitive(optional(duration, "duration")),
+            ))
+            appApi.postJson(site, token, "workouts", payload.toString())
+        }, onSaved = ::manualWorkoutCreated)
+    }
+
+    private fun manualWorkoutCreated(raw: String) {
+        val id = Json.parseToJsonElement(raw).jsonObject.getValue("workout_id").jsonPrimitive.content.toLong()
+        refreshRecordedWorkout(id, "Workout saved.")
+    }
+
+    private fun reviewWorkoutSummary(row: JsonObject): String = buildList {
+        row.textValue("start")?.let(::add)
+        row.textValue("distance_m")?.toDoubleOrNull()?.let {
+            add(UnitFormatter.planned(it, row.textValue("type") ?: "pool", dashboard?.units ?: DisplayUnits()))
+        }
+        (row.textValue("duration_ms") ?: row.textValue("elapsed_time_ms"))?.toLongOrNull()?.let { add(durationLabel(it)) }
+    }.joinToString(" · ").ifBlank { "No summary available" }
+
+    private fun showPendingUploadReviews() {
+        readOwnerObject("workouts/import-reviews", "Uploads waiting for review") { data, site, token ->
+            val reviews = data.getValue("reviews").jsonArray.map { it.jsonObject }
+            val fields = card()
+            val dialog = AlertDialog.Builder(this).setTitle("Uploads waiting for review")
+                .setView(ScrollView(this).apply { addView(fields) }).setNegativeButton("Close", null).show()
+            if (reviews.isEmpty()) fields.addView(body("No uploads are waiting for review."))
+            reviews.forEach { review ->
+                val existing = review.getValue("existing").jsonObject
+                fields.addView(actionButton("Review ${review.textValue("source").orEmpty().uppercase(Locale.ROOT)} upload") {
+                    if (!isCurrentConnection(site, token)) return@actionButton
+                    dialog.dismiss()
+                    showPendingUploadReview(review.getValue("id").jsonPrimitive.content.toLong())
+                })
+                fields.addView(body(reviewWorkoutSummary(existing)))
+            }
+        }
+    }
+
+    private fun showPendingUploadReview(id: Long) {
+        val route = "workouts/import-reviews/$id"
+        readOwnerObject(route, "Compare upload") { data, site, token ->
+            val comparison = card().apply {
+                addView(title("Incoming upload"))
+                addView(body(reviewWorkoutSummary(data.getValue("incoming").jsonObject)))
+                addView(title("Existing workout"))
+                addView(body(reviewWorkoutSummary(data.getValue("existing").jsonObject)))
+            }
+            val choices = listOf("Attach to existing workout", "Import as a separate workout")
+            val picker = Spinner(this).apply {
+                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                    listOf("Choose an action") + choices)
+            }
+            comparison.addView(picker)
+            planningForm("Resolve upload", comparison, scope = "workouts:write", submitLabel = "Confirm", submit = { origin, accessToken ->
+                require(origin == site && accessToken == token) { "The account changed. Reopen the review." }
+                val choice = when (picker.selectedItemPosition) {
+                    1 -> "attach"
+                    2 -> "separate"
+                    else -> throw IllegalArgumentException("Choose how to import this upload.")
+                }
+                try {
+                    val accountKey = secretStore.workoutUploadAccountKey()
+                    val queued = workoutUploadQueue.entries().firstOrNull {
+                        it.accountKey == accountKey && it.reviewImportId == id && it.state == WorkoutUploadState.REVIEW_REQUIRED
+                    }
+                    require(isCurrentConnection(site, token)) { "The account changed. Reopen the review." }
+                    val payload = mutableMapOf("choice" to JsonPrimitive(choice))
+                    queued?.locationId?.let { payload["location_id"] = JsonPrimitive(it) }
+                    val response = appApi.postJson(site, token, route, JsonObject(payload).toString())
+                    if (queued != null && isCurrentConnection(site, token)) {
+                        runCatching { workoutUploadQueue.finish(queued.id, WorkoutUploadState.IMPORTED, "Upload review resolved in Swim Log.") }
+                        refreshWorkoutUploadQueue()
+                    }
+                    response
+                } catch (failure: AppApiRequestException) {
+                    if (failure.status == 404 || failure.status == 409) throw IllegalArgumentException("This upload changed or its source is unavailable. Reopen the review list.")
+                    throw failure
+                }
+            }) { raw ->
+                val workoutId = Json.parseToJsonElement(raw).jsonObject.getValue("workout_id").jsonPrimitive.content.toLong()
+                refreshRecordedWorkout(workoutId, "Upload review resolved.")
+                showPendingUploadReviews()
+            }
+        }
+    }
+
+    private fun showDuplicateReviews(pageNumber: Int = 1) {
+        readOwnerObject("workout-reconciliation/candidates?page=$pageNumber", "Review possible duplicates") { data, site, token ->
+            val pairs = data.getValue("pairs").jsonArray.map { it.jsonObject }
+            val pages = data.textValue("pages")?.toIntOrNull() ?: 0
+            val fields = card()
+            val dialog = AlertDialog.Builder(this).setTitle("Possible duplicate workouts")
+                .setView(ScrollView(this).apply { addView(fields) }).setNegativeButton("Close", null).show()
+            if (pairs.isEmpty()) fields.addView(body("No candidates on this page."))
+            pairs.forEach { pair ->
+                val first = pair.getValue("a").jsonObject
+                val decision = pair.getValue("decision").jsonObject.textValue("status").orEmpty()
+                fields.addView(actionButton("${activityLabel(first.textValue("type").orEmpty())} · ${first.textValue("start").orEmpty()}") {
+                    if (!isCurrentConnection(site, token)) return@actionButton
+                    dialog.dismiss()
+                    showDuplicatePair(pair, pageNumber, site, token)
+                })
+                fields.addView(body(decision.replaceFirstChar(Char::uppercase)))
+            }
+            if (pageNumber > 1) fields.addView(actionButton("Previous page") { dialog.dismiss(); showDuplicateReviews(pageNumber - 1) })
+            if (pageNumber < pages) fields.addView(actionButton("Next page") { dialog.dismiss(); showDuplicateReviews(pageNumber + 1) })
+        }
+    }
+
+    private fun showDuplicatePair(pair: JsonObject, pageNumber: Int, site: String, token: String) {
+        val a = pair.getValue("a").jsonObject
+        val b = pair.getValue("b").jsonObject
+        val decision = pair.getValue("decision").jsonObject
+        val status = decision.textValue("status")
+        val preferred = decision.textValue("preferred_workout_id")
+        val fields = card().apply {
+            addView(title("Workout A · ${pair.textValue("source_a").orEmpty()}"))
+            addView(body(reviewWorkoutSummary(a)))
+            addView(title("Workout B · ${pair.textValue("source_b").orEmpty()}"))
+            addView(body(reviewWorkoutSummary(b)))
+            addView(body("Current decision: ${status.orEmpty()}" + when (preferred) {
+                a.textValue("id") -> " · Workout A counts toward totals"
+                b.textValue("id") -> " · Workout B counts toward totals"
+                else -> ""
+            }))
+            val flags = (pair["comparison"] as? JsonObject)?.get("conflicts")?.jsonArray.orEmpty()
+            if (flags.isNotEmpty()) addView(body("Differences: " + flags.joinToString(", ") { it.jsonPrimitive.content.replace('_', ' ') }))
+            addView(body("Linking keeps both workouts and counts the preferred workout toward totals."))
+        }
+        if ("reconciliation:write" !in secretStore.appScopes()) {
+            AlertDialog.Builder(this).setTitle("Duplicate comparison")
+                .setView(ScrollView(this).apply { addView(fields) })
+                .setPositiveButton("Back") { _, _ -> showDuplicateReviews(pageNumber) }.show()
+            return
+        }
+        val choices = listOf("Choose a decision", "Link and prefer workout A", "Link and prefer workout B", "Dismiss suggestion") +
+            if (status in setOf("linked", "dismissed")) listOf("Clear decision") else emptyList()
+        val choice = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, choices)
+        }
+        fields.addView(choice)
+        planningForm("Review duplicate pair", fields, scope = "reconciliation:write", submit = { origin, accessToken ->
+            require(origin == site && accessToken == token) { "The account changed. Reopen the list." }
+            val selection = choice.selectedItemPosition
+            val action = when (selection) {
+                1, 2 -> "link"
+                3 -> "dismiss"
+                4 -> "clear"
+                else -> throw IllegalArgumentException("Choose a decision.")
+            }
+            val payload = mutableMapOf(
+                "a" to a.getValue("id"), "b" to b.getValue("id"), "action" to JsonPrimitive(action),
+                "revision" to decision.getValue("revision"),
+            )
+            if (action == "link") payload["preferred_workout_id"] = (if (selection == 1) a else b).getValue("id")
+            try {
+                appApi.postJson(site, token, "workout-reconciliation/review", JsonObject(payload).toString())
+            } catch (failure: AppApiRequestException) {
+                if (failure.status == 409) throw IllegalArgumentException("This review changed on the server. Reopen the list.")
+                throw failure
+            }
+        }) {
+            loadDashboard(force = true)
+            calendarDataRange?.let { loadCalendar(it, force = true) }
+            showDuplicateReviews(pageNumber)
+        }
+    }
+
+    private fun showTrainingCollections() {
+        readOwnerObject("training-plan-collections", "Training plans") { data, site, token ->
+            val fields = card()
+            val collections = data.getValue("collections").jsonArray.map { it.jsonObject }
+            val dialog = AlertDialog.Builder(this).setTitle("Imported training plans")
+                .setView(ScrollView(this).apply { addView(fields) }).setNegativeButton("Close", null).show()
+            if (collections.isEmpty()) fields.addView(body("Import a PDF plan to schedule its workouts together."))
+            collections.forEach { collection ->
+                fields.addView(actionButton(collection.textValue("title").orEmpty()) {
+                    if (!isCurrentConnection(site, token)) return@actionButton
+                    dialog.dismiss()
+                    scheduleTrainingCollection(collection.getValue("id").jsonPrimitive.content.toLong())
+                })
+            }
+        }
+    }
+
+    private fun scheduleTrainingCollection(id: Long) {
+        val route = "training-plan-collections/$id/schedule"
+        readOwnerObject(route, "Schedule training plan") { data, site, token ->
+            val rows = data.getValue("workouts").jsonArray.map { it.jsonObject }
+            val today = LocalDate.now(dashboard?.zone ?: ZoneId.systemDefault())
+            val assignments = linkedMapOf<String, LocalDate>()
+            val fields = card()
+            fields.addView(title(data.textValue("title").orEmpty()))
+            fields.addView(body("Choose a date for each workout you want to schedule."))
+            rows.forEach { row ->
+                val workoutId = row.getValue("id").jsonPrimitive.content
+                fields.addView(body(row.textValue("title").orEmpty()))
+                if (row.textValue("scheduled") == "true") {
+                    fields.addView(body("Already scheduled"))
+                } else {
+                    val choose = planningDateButton(today) { date -> assignments[workoutId] = date }
+                    choose.text = "Choose date"
+                    fields.addView(choose)
+                    fields.addView(outlinedButton("Skip this workout") {
+                        assignments.remove(workoutId)
+                        choose.text = "Choose date"
+                    })
+                }
+            }
+            if (rows.none { it.textValue("scheduled") != "true" }) {
+                AlertDialog.Builder(this).setTitle("Schedule training plan")
+                    .setMessage("There are no unscheduled workouts in this collection.")
+                    .setPositiveButton("Back") { _, _ -> showTrainingCollections() }.show()
+                return@readOwnerObject
+            }
+            var firstDate: LocalDate? = null
+            planningForm("Schedule training plan", fields, submitLabel = "Schedule", submit = { origin, accessToken ->
+                require(origin == site && accessToken == token) { "The account changed. Reopen the training plan." }
+                require(assignments.isNotEmpty()) { "Choose a date for at least one workout." }
+                require(assignments.values.none { it.isBefore(today) }) { "Choose today or a future date." }
+                firstDate = assignments.values.minOrNull()
+                val payload = JsonObject(mapOf("assignments" to JsonObject(assignments.mapValues { JsonPrimitive(it.value.toString()) })))
+                appApi.postJson(site, token, route, payload.toString())
+            }) { _ ->
+                firstDate?.let { selectedCalendarDate = it }
+                showScreen(Tab.CALENDAR)
+                finishPlannedWorkoutChange("Training plan workouts scheduled.")
+                android.widget.Toast.makeText(this, "Training plan workouts scheduled.", android.widget.Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -3429,6 +4055,10 @@ class MainActivity : ComponentActivity() {
         })
         if (canWrite && filter == "active") {
             fields.addView(actionButton("Create prescription") { dialog.dismiss(); editPrescription(null) })
+            fields.addView(actionButton("Schedule imported training plan") {
+                dialog.dismiss()
+                showTrainingCollections()
+            })
             fields.addView(actionButton("Import PDF plan") {
                 AlertDialog.Builder(this).setTitle("Import PDF plan")
                     .setMessage("Choose a PDF with selectable text that you have permission to import. You will review each workout before saving.")
@@ -3616,9 +4246,10 @@ class MainActivity : ComponentActivity() {
                     else -> failure
                 }
             }
-        }) {
-            android.widget.Toast.makeText(this, "PDF plan imported into the prescription library.", android.widget.Toast.LENGTH_LONG).show()
-            showPrescriptionLibrary()
+        }) { raw ->
+            val planId = Json.parseToJsonElement(raw).jsonObject.getValue("plan_id").jsonPrimitive.content.toLong()
+            android.widget.Toast.makeText(this, "PDF plan imported.", android.widget.Toast.LENGTH_LONG).show()
+            scheduleTrainingCollection(planId)
         }
     }
 
@@ -4614,11 +5245,14 @@ class MainActivity : ComponentActivity() {
     private fun loadCalendar(range: CalendarDateRange, force: Boolean = false) {
         if (!cachePrimed || (!force && calendarLoadingRange == range)) return
         if (!force && calendarDataRange == range && CachePolicy.isFresh(calendarFetchedAt, System.currentTimeMillis())) return
+        val month = CalendarDateRanges.monthForGrid(range)
+        val requestLand = landActivitiesAvailable
+        val landQuery = if (requestLand) "&include_land=1" else ""
         val site = secretStore.endpoint() ?: return
         val token = secretStore.token() ?: return
         val partition = cachePartition ?: secretStore.ensureCachePartition().also { cachePartition = it }
         val requestId = ++calendarRequestId
-        val cacheKey = CachePolicy.calendarKey(partition, range)
+        val cacheKey = CachePolicy.calendarKey(partition, range) + if (requestLand) ":land" else ""
         calendarLoadingRange = range
         calendarError = null
         refreshFailed = false
@@ -4637,15 +5271,16 @@ class MainActivity : ComponentActivity() {
                             calendarDataRange = range
                             calendarFetchedAt = cached.savedAtMillis
                             if (currentTab == Tab.CALENDAR) renderCalendar()
-                            if (CachePolicy.isFresh(cached.savedAtMillis, System.currentTimeMillis())) return@launch
+                            if ((month == null || cachedData.monthTotals != null) &&
+                                CachePolicy.isFresh(cached.savedAtMillis, System.currentTimeMillis())) return@launch
                         }
                     }
                 }
 
                 val zone = dashboard?.zone ?: ZoneId.systemDefault()
-                val raw = appApi.get(site, token, "calendar?start=${range.start}&end=${range.endInclusive}")
+                val raw = appApi.get(site, token, "calendar?start=${range.start}&end=${range.endInclusive}$landQuery")
                 var result = CalendarResponseParser.parse(raw, zone)
-                if (landActivitiesAvailable) {
+                if (requestLand && !result.includesLand) {
                     val workouts = mutableListOf<DashboardWorkout>()
                     var pageNumber = 1
                     while (pageNumber <= 10) {
@@ -4658,6 +5293,26 @@ class MainActivity : ComponentActivity() {
                         pageNumber++
                     }
                     result = result.copy(workouts = workouts.distinctBy { it.id }.sortedByDescending { it.start })
+                }
+                if (month != null && requestId == calendarRequestId && isCurrentConnection(site, token)) {
+                    val previous = calendarData?.takeIf { calendarDataRange == range }?.monthTotals
+                    val totals = try {
+                        val monthly = appApi.get(site, token, "calendar?start=${month.atDay(1)}&end=${month.atEndOfMonth()}$landQuery")
+                        CalendarResponseParser.monthTotals(monthly, month)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    result = result.copy(monthTotals = totals)
+                    // Keep saved totals visible on a failed refresh without overwriting the stored snapshot later.
+                    if (totals == null && previous != null && requestId == calendarRequestId && isCurrentConnection(site, token)) {
+                        calendarData = result.copy(monthTotals = previous)
+                        calendarError = "Monthly refresh failed. Showing saved totals."
+                        statusText = calendarError.orEmpty()
+                        refreshFailed = true
+                        return@launch
+                    }
                 }
                 if (requestId != calendarRequestId || !isCurrentConnection(site, token)) return@launch
                 calendarData = result

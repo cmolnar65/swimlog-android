@@ -49,4 +49,5 @@ internal data class QueuedWorkoutFile(
     val locationId: Long? = null,
     val locationName: String? = null,
     val importedWorkoutId: Long? = null,
+    val reviewImportId: Long? = null,
 )

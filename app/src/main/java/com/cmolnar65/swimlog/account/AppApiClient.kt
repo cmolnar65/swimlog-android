@@ -28,7 +28,7 @@ internal sealed class AppAuthorizationCallback {
 }
 internal data class AppTokenGrant(val token: String, val scopes: Set<String>)
 internal enum class WorkoutFileUploadStatus { IMPORTED, DUPLICATE, REVIEW_REQUIRED }
-internal data class WorkoutFileUploadResult(val status: WorkoutFileUploadStatus, val workoutId: Long? = null)
+internal data class WorkoutFileUploadResult(val status: WorkoutFileUploadStatus, val workoutId: Long? = null, val reviewImportId: Long? = null)
 
 internal object AppApiAuthorizationProtocol {
     const val CLIENT_ID = "swimlog_android_api"
@@ -139,7 +139,7 @@ internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.
         return when (data["status"]?.toString()?.trim('"')) {
             "imported" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.IMPORTED, data["workout_id"]?.toString()?.toLongOrNull())
             "duplicate" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.DUPLICATE)
-            "review_required" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.REVIEW_REQUIRED)
+            "review_required" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.REVIEW_REQUIRED, reviewImportId = data["import_id"]?.toString()?.toLongOrNull())
             else -> throw AppApiRequestException()
         }
     }

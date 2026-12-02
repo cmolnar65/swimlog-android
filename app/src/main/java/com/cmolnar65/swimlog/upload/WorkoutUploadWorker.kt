@@ -71,7 +71,7 @@ class WorkoutUploadWorker(context: Context, params: WorkerParameters) : Coroutin
                             ?: "Uploaded; it is waiting for review in Swim Log."
                         else -> null
                     }
-                    queue.finish(item.id, state, message)
+                    queue.finish(item.id, state, message, outcome?.reviewImportId)
                 } catch (network: AppApiNetworkException) {
                     queue.setState(item.id, WorkoutUploadState.QUEUED, "Waiting for a secure connection; Android will retry.")
                     return Result.retry()

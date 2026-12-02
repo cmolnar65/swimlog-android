@@ -1,6 +1,9 @@
 package com.cmolnar65.swimlog.cache
 
 import com.cmolnar65.swimlog.account.CalendarData
+import com.cmolnar65.swimlog.account.CalendarGoalMarker
+import com.cmolnar65.swimlog.account.CalendarPeriodSummary
+import com.cmolnar65.swimlog.account.CalendarPlanComparison
 import com.cmolnar65.swimlog.account.CalendarEvent
 import com.cmolnar65.swimlog.account.CalendarPlan
 import com.cmolnar65.swimlog.account.CalendarDateRange
@@ -66,17 +69,18 @@ internal data class CachedWorkout(
     val maxHeartRate: Double? = null,
     val averageCadence: Double? = null,
     val maxCadence: Double? = null,
+    val poolLengthMeters: Double? = null,
 ) {
     fun toWorkout() = DashboardWorkout(
         id, type, ZonedDateTime.parse(start), distanceMeters, originalDistance, originalUnit, courseUnit, elapsedMs,
-        location, sourceType, movingMs, primaryStroke, averageHeartRate, maxHeartRate, averageCadence, maxCadence,
+        location, sourceType, movingMs, primaryStroke, averageHeartRate, maxHeartRate, averageCadence, maxCadence, poolLengthMeters,
     )
 
     companion object {
         fun from(value: DashboardWorkout) = CachedWorkout(
             value.id, value.type, value.start.toString(), value.distanceMeters, value.originalDistance,
             value.originalUnit, value.courseUnit, value.elapsedMs, value.location, value.sourceType, value.movingMs,
-            value.primaryStroke, value.averageHeartRate, value.maxHeartRate, value.averageCadence, value.maxCadence,
+            value.primaryStroke, value.averageHeartRate, value.maxHeartRate, value.averageCadence, value.maxCadence, value.poolLengthMeters,
         )
     }
 }
@@ -110,6 +114,10 @@ internal data class CalendarSnapshot(
     val workouts: List<CachedWorkout>,
     val plans: List<CachedCalendarPlan>,
     val events: List<CachedCalendarEvent>,
+    val goals: List<CalendarGoalMarker> = emptyList(),
+    val weeks: List<CalendarPeriodSummary> = emptyList(),
+    val monthTotals: CalendarPeriodSummary? = null,
+    val includesLand: Boolean = false,
 )
 
 @Serializable
@@ -127,16 +135,17 @@ internal data class CachedCalendarPlan(
     val primaryStroke: String? = null,
     val instructions: String? = null,
     val completedWorkoutId: Long? = null,
+    val comparison: CalendarPlanComparison? = null,
 ) {
     fun toPlan() = CalendarPlan(
         id, LocalDate.parse(date), startTime, title, type, distanceMeters, status,
-        durationMs, poolLengthMeters, poolCourse, primaryStroke, instructions, completedWorkoutId,
+        durationMs, poolLengthMeters, poolCourse, primaryStroke, instructions, completedWorkoutId, comparison,
     )
 
     companion object {
         fun from(value: CalendarPlan) = CachedCalendarPlan(
             value.id, value.date.toString(), value.startTime, value.title, value.type, value.distanceMeters, value.status,
-            value.durationMs, value.poolLengthMeters, value.poolCourse, value.primaryStroke, value.instructions, value.completedWorkoutId,
+            value.durationMs, value.poolLengthMeters, value.poolCourse, value.primaryStroke, value.instructions, value.completedWorkoutId, value.comparison,
         )
     }
 }
@@ -182,7 +191,7 @@ internal object ScreenCacheCodec {
     fun calendarData(value: CalendarSnapshot): CalendarData = CalendarData(
         value.workouts.map(CachedWorkout::toWorkout),
         value.plans.map(CachedCalendarPlan::toPlan),
-        value.events.map(CachedCalendarEvent::toEvent),
+        value.events.map(CachedCalendarEvent::toEvent), value.goals, value.weeks, value.monthTotals, value.includesLand,
     )
 
     fun workoutListSnapshot(value: List<com.cmolnar65.swimlog.account.DashboardWorkout>, page: Int, pages: Int, total: Int?) =
@@ -205,7 +214,7 @@ internal object ScreenCacheCodec {
     fun calendarSnapshot(value: CalendarData) = CalendarSnapshot(
         value.workouts.map(CachedWorkout::from),
         value.plans.map(CachedCalendarPlan::from),
-        value.events.map(CachedCalendarEvent::from),
+        value.events.map(CachedCalendarEvent::from), value.goals, value.weeks, value.monthTotals, value.includesLand,
     )
 }
 

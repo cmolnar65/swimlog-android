@@ -149,9 +149,9 @@ internal class WorkoutUploadQueue(context: Context) {
         }
     }
 
-    suspend fun finish(id: String, state: WorkoutUploadState, message: String? = null) = mutex.withLock {
+    suspend fun finish(id: String, state: WorkoutUploadState, message: String? = null, reviewImportId: Long? = null) = mutex.withLock {
         withContext(Dispatchers.IO) {
-            updateEntry(id) { it.copy(state = state, message = message) }
+            updateEntry(id) { it.copy(state = state, message = message, reviewImportId = reviewImportId) }
             dataFile(id).delete()
             trimCompletedEntries()
         }
