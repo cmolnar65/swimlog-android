@@ -1656,6 +1656,7 @@ class MainActivity : ComponentActivity() {
         actions["Linked plan and prescription"] = { showRecordedWorkoutAssociations(workout.id) }
         val canEdit = "workouts:write" in secretStore.appScopes()
         if (canEdit) {
+            actions["Public visibility"] = { editWorkoutVisibility(workout.id) }
             actions["Edit location"] = { loadWorkoutLocations(workout) }
             actions["Edit notes"] = { openRecordedWorkoutEditor(workout, manual = false) }
             if (workout.type == "pool" && workout.sourceType == "manual") {
@@ -1689,6 +1690,72 @@ class MainActivity : ComponentActivity() {
                 menu.show()
             }
         }
+    }
+
+    private fun editWorkoutVisibility(id: Long) {
+        val path = "workouts/$id/visibility"
+        readOwnerObject(path, "Public visibility") { state, site, token ->
+            val nonce = state.getValue("nonce").jsonPrimitive.content
+            val revision = state.getValue("revision").jsonPrimitive.content.toInt()
+            val publicWorkout = CheckBox(this).apply {
+                text = "Make workout public"
+                isChecked = state.textValue("visibility") in setOf("public", "legacy_public")
+            }
+            val publicRoute = CheckBox(this).apply {
+                text = "Share GPS route publicly"
+                isEnabled = publicWorkout.isChecked
+                isChecked = publicWorkout.isChecked && state.textValue("route_public") == "true"
+            }
+            publicWorkout.setOnCheckedChangeListener { _, enabled ->
+                if (!enabled) publicRoute.isChecked = false
+                publicRoute.isEnabled = enabled
+            }
+            val fields = card().apply {
+                addView(title("Current public access"))
+                addView(body(workoutVisibilityStatus(state)))
+                if (state.textValue("blocked_reason") == "public_results_disabled") {
+                    addView(body("Public Results is off in Swimmer Configuration. Saving a public preference will not make this workout visible until that account setting is enabled."))
+                }
+                addView(publicWorkout)
+                addView(publicRoute)
+                addView(body("Public workouts are read-only. Notes, photos, and source files stay private. Public GPS sharing can expose where you started and finished, and requires your account’s public-route consent."))
+            }
+            planningForm("Public visibility", fields, scope = "workouts:write", submit = { origin, accessToken ->
+                require(site == origin && token == accessToken) { "The account changed. Reopen the workout." }
+                val isPublic = publicWorkout.isChecked
+                val payload = JsonObject(mapOf(
+                    "visibility" to JsonPrimitive(if (isPublic) "public" else "private"),
+                    "route_public" to JsonPrimitive(isPublic && publicRoute.isChecked),
+                    "nonce" to JsonPrimitive(nonce),
+                    "revision" to JsonPrimitive(revision),
+                ))
+                try {
+                    appApi.patchJson(site, token, path, payload.toString())
+                } catch (failure: AppApiRequestException) {
+                    when (failure.status) {
+                        403 -> throw IllegalArgumentException("Access was denied or this editor expired. Reopen the visibility controls.")
+                        409 -> throw IllegalArgumentException("Visibility changed elsewhere. Reopen the controls to see the current state.")
+                        503 -> throw IllegalArgumentException("Sharing is unavailable on the server right now.")
+                        else -> throw failure
+                    }
+                }
+            }) { raw ->
+                val saved = Json.parseToJsonElement(raw).jsonObject
+                AlertDialog.Builder(this).setTitle("Visibility saved")
+                    .setMessage(workoutVisibilityStatus(saved))
+                    .setPositiveButton("Close", null).show()
+            }
+        }
+    }
+
+    private fun workoutVisibilityStatus(state: JsonObject): String {
+        val workout = if (state.textValue("effective_public") == "true") "Workout is publicly viewable." else "Workout is private."
+        val route = when {
+            state.textValue("effective_route_public") == "true" -> "Saved GPS geometry is allowed on the public workout."
+            state.textValue("route_public") == "true" -> "GPS sharing is selected but currently blocked by account or workout settings."
+            else -> "GPS route is private."
+        }
+        return "$workout $route"
     }
 
     private fun showSavedWorkoutRoute(id: Long) {
