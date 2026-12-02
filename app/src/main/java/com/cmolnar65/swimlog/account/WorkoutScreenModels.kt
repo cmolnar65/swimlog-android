@@ -49,6 +49,7 @@ internal data class WorkoutDetailTile(
     val children: List<WorkoutDetailTile> = emptyList(),
     val graphProgress: Int? = null,
     val expandedByDefault: Boolean = false,
+    val stroke: String? = null,
 )
 internal data class WorkoutPerformanceTile(
     val distanceLabel: String,
@@ -234,6 +235,7 @@ internal object WorkoutDetailParser {
                     summary = summary,
                     details = details,
                     isRest = rest,
+                    stroke = stroke?.let(::strokeLabel),
                 ),
                 startOffsetMs = row.number("start_offset_ms")?.toLong()?.takeIf { it >= 0 },
                 distanceMeters = distance,
@@ -285,7 +287,13 @@ internal object WorkoutDetailParser {
             }
             val restOnly = if (children.isEmpty()) lap.tile.isRest
             else children.all { it.isRest }
+            val childStrokes = children.filterNot { it.isRest }.mapNotNull { it.stroke }.distinct()
+            val intervalStroke = if (restOnly) null else when {
+                childStrokes.size > 1 -> "Mixed"
+                else -> lap.tile.stroke ?: childStrokes.singleOrNull()
+            }
             lap.tile.copy(
+                stroke = intervalStroke,
                 title = if (restOnly) "REST" else lap.tile.title,
                 isRest = restOnly,
                 summary = (listOfNotNull(graphDistance?.let { UnitFormatter.swim(it, distanceUnit, showSecondary) }) +
@@ -378,7 +386,7 @@ internal object WorkoutDetailParser {
         "FR", "FREESTYLE" -> "Freestyle"
         "BR", "BREASTSTROKE" -> "Breaststroke"
         "BACK", "BK", "BACKSTROKE" -> "Backstroke"
-        "FLY", "BUTTERFLY" -> "Butterfly"
+        "FL", "BU", "FLY", "BUTTERFLY" -> "Butterfly"
         "MIXED", "MX" -> "Mixed"
         else -> stroke
     }
