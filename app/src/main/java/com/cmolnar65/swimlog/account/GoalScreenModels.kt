@@ -35,8 +35,9 @@ internal data class SwimGoal(
     val progressDistanceMeters: Double?,
     val progressDurationMs: Long?,
     val progressCount: Int?,
+    val achievementCount: Int,
 ) {
-    val hasAchievementHistory: Boolean get() = status == "achieved" || completionDate != null
+    val hasAchievementHistory: Boolean get() = status == "achieved" || completionDate != null || achievementCount > 0
 
     fun progressLabel(units: DisplayUnits): String = when (type) {
         "single_performance" -> "Target pace ${durationLabel(targetPaceMs ?: 0)}"
@@ -100,6 +101,7 @@ internal object GoalScreenLogic {
                 progressDistanceMeters = row.number("progress_meters") ?: row.number("progress_distance_m"),
                 progressDurationMs = row.number("progress_duration_ms")?.toLong(),
                 progressCount = row.number("progress_count")?.toInt() ?: row.number("current_session_count")?.toInt(),
+                achievementCount = row.number("achievement_count")?.toInt() ?: 0,
             )
         }
     }
@@ -181,6 +183,35 @@ internal object GoalScreenLogic {
         return buildJsonObject { fields.forEach { (key, value) -> put(key, JsonPrimitive(value)) } }.toString()
     }
 
+    fun editValues(goal: SwimGoal): Map<String, String> = buildMap {
+        put("title", goal.title)
+        goal.courseUnit?.let { put("course_unit", it) }
+        goal.startDate?.let { put("start_date", it.toString()); put("start_month", YearMonth.from(it).toString()) }
+        goal.endDate?.let { put("end_date", it.toString()); put("end_month", YearMonth.from(it).toString()) }
+        goal.targetDistanceValue?.let { put("target_distance_value", it.toInt().toString()) }
+        goal.targetDistanceMeters?.let { meters ->
+            val value = if (goal.courseUnit == "yd") meters / 0.9144 else meters
+            put("target_distance", nativeDistanceLabel(value))
+        }
+        goal.targetPaceMs?.let { put("target_pace", paceLabel(it)) }
+        goal.targetDurationMs?.let { put("target_duration", durationEditLabel(it)) }
+        goal.targetCount?.let { put("target_count", it.toString()) }
+        goal.frequencyPerWeek?.let { put("frequency_per_week", it.toString()) }
+        goal.targetImprovementMs?.let { put("target_improvement_seconds", (it / 1000.0).toString()) }
+        if (goal.type == "pb_improvement") {
+            // Its target distance is stored separately from date-range distances.
+            goal.targetDistanceValue?.let { put("target_distance_value", it.toInt().toString()) }
+        }
+        if (goal.type == "single_workout_pb") {
+            goal.targetDistanceMeters?.let { meters ->
+                val value = if (goal.courseUnit == "yd") meters / 0.9144 else meters
+                put("target_distance", nativeDistanceLabel(value))
+            }
+        }
+        // A one-time performance goal is anchored to the current date by the service.
+        if (goal.type == "single_performance" || goal.type == "pb_improvement") remove("start_date")
+    }
+
     fun paceToMillis(input: String): Long {
         val parts = input.trim().split(':')
         require(parts.size in 1..2) { "Enter pace as seconds or M:SS.hh." }
@@ -194,6 +225,26 @@ internal object GoalScreenLogic {
         }
         require(seconds > 0 && seconds.isFinite()) { "Enter a positive target pace." }
         return (seconds * 1000).toLong()
+    }
+
+    private fun paceLabel(millis: Long): String {
+        val seconds = millis.coerceAtLeast(0) / 1000.0
+        return "%d:%05.2f".format(java.util.Locale.ROOT, (seconds / 60).toInt(), seconds % 60)
+    }
+
+    private fun nativeDistanceLabel(value: Double): String = java.math.BigDecimal.valueOf(value)
+        .setScale(3, java.math.RoundingMode.HALF_UP)
+        .stripTrailingZeros()
+        .toPlainString()
+
+    private fun durationEditLabel(millis: Long): String {
+        val totalSeconds = millis.coerceAtLeast(0) / 1000
+        val hundredths = (millis.coerceAtLeast(0) % 1000) / 10
+        val hours = totalSeconds / 3600
+        val minutes = (totalSeconds % 3600) / 60
+        val seconds = totalSeconds % 60
+        return if (hours > 0) "%d:%02d:%02d.%02d".format(java.util.Locale.ROOT, hours, minutes, seconds, hundredths)
+        else "%d:%02d.%02d".format(java.util.Locale.ROOT, minutes, seconds, hundredths)
     }
 
     fun durationToMillis(input: String): Long {
