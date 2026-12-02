@@ -363,6 +363,7 @@ class MainActivity : ComponentActivity() {
             Tab.SETTINGS -> renderSettings()
             Tab.UPLOAD -> renderUploadWorkout()
             Tab.GOALS -> renderGoals()
+            Tab.ANALYTICS -> renderAnalytics()
             Tab.EVENTS -> renderEvents()
         }
         updateRefreshIndicator()
@@ -405,6 +406,178 @@ class MainActivity : ComponentActivity() {
             }
         }
         addStatus()
+    }
+
+    private data class PersonalBest(
+        val distance: Int,
+        val stroke: String,
+        val durationMs: Long,
+        val achievedAt: String?,
+        val workoutId: Long?,
+    )
+
+    private var analyticsCourse: String? = null
+    private var analyticsStroke: String? = null
+    private var analyticsDistance: Int? = null
+    private data class AnalyticsQuery(val site: String, val token: String, val course: String)
+    private var analyticsQuery: AnalyticsQuery? = null
+    private var analyticsRows: List<PersonalBest>? = null
+    private var analyticsError = false
+    private var analyticsLoading = false
+    private var analyticsRequestId = 0
+
+    private fun analyticsFilter(label: String, options: List<String>, select: (Int) -> Unit): Button =
+        actionButton("$label ▾") {}.apply {
+            setOnClickListener { anchor ->
+                android.widget.PopupMenu(this@MainActivity, anchor).apply {
+                    options.forEachIndexed { index, option -> menu.add(0, index, index, option) }
+                    setOnMenuItemClickListener { item -> select(item.itemId); true }
+                }.show()
+            }
+        }
+
+    private fun analyticsStrokeLabel(stroke: String): String = when (stroke) {
+        "FR" -> "Freestyle"
+        "BR" -> "Breaststroke"
+        "BACK" -> "Backstroke"
+        "FLY" -> "Butterfly"
+        "MIXED" -> "Mixed"
+        "OVERALL" -> "Overall"
+        else -> "Unknown stroke"
+    }
+
+    private fun parsePersonalBests(raw: String, key: String, course: String): List<PersonalBest> =
+        Json.parseToJsonElement(raw).jsonObject.getValue(key).jsonArray.mapNotNull { item ->
+            val row = item.jsonObject
+            if (row.textValue("course_unit") != course) return@mapNotNull null
+            val distance = row.textValue("distance_value")?.toIntOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+            val duration = row.textValue("duration_ms")?.toLongOrNull()?.takeIf { it > 0 } ?: return@mapNotNull null
+            PersonalBest(distance, row.textValue("stroke").orEmpty(), duration, row.textValue("achieved_at"),
+                row.textValue("workout_id")?.toLongOrNull()?.takeIf { it > 0 })
+        }
+
+    private fun renderAnalytics() {
+        page.removeAllViews()
+        page.addView(header("Analytics"))
+        if (!secretStore.isAppToken()) {
+            page.addView(card().apply {
+                addView(body("Connect your Swim Log account to see your personal bests."))
+                addView(actionButton("Connect Swim Log") { startAuthorization(incremental = false) })
+            }, cardParams())
+            return
+        }
+        val course = analyticsCourse ?: dashboard?.units?.swimCourse?.takeIf { it == "m" || it == "yd" } ?: "m"
+        val matching = analyticsQuery == AnalyticsQuery(secretStore.endpoint().orEmpty(), secretStore.token().orEmpty(), course)
+        val rows = analyticsRows.takeIf { matching }.orEmpty()
+        val distances = rows.map { it.distance }.distinct().sorted()
+        val strokes = rows.map { it.stroke }.distinct().sortedBy(::analyticsStrokeLabel)
+        page.addView(card().apply {
+            addView(title("Personal Bests"))
+            val courses = listOf("Meters", "Yards")
+            addView(analyticsFilter(if (course == "yd") "Course: Yards" else "Course: Meters", courses) { index ->
+                val next = if (index == 1) "yd" else "m"
+                if (next != course) {
+                    analyticsCourse = next
+                    analyticsDistance = null
+                    analyticsStroke = null
+                    renderAnalytics()
+                }
+            })
+            if (rows.isNotEmpty()) {
+                addView(analyticsFilter(analyticsDistance?.let { "Distance: $it $course" } ?: "All distances",
+                    listOf("All distances") + distances.map { "$it $course" }) { index ->
+                    analyticsDistance = distances.getOrNull(index - 1)
+                    renderAnalytics()
+                })
+                addView(analyticsFilter(analyticsStroke?.let { "Stroke: ${analyticsStrokeLabel(it)}" } ?: "All strokes",
+                    listOf("All strokes") + strokes.map(::analyticsStrokeLabel)) { index ->
+                    analyticsStroke = strokes.getOrNull(index - 1)
+                    renderAnalytics()
+                })
+            }
+        }, cardParams())
+
+        val visible = rows.filter {
+            (analyticsDistance == null || it.distance == analyticsDistance) &&
+                (analyticsStroke == null || it.stroke == analyticsStroke)
+        }.sortedWith(compareBy<PersonalBest> { it.distance }.thenBy { analyticsStrokeLabel(it.stroke) })
+        when {
+            matching && analyticsError -> page.addView(card().apply {
+                addView(body("Could not load personal bests. Check your connection and Swim Log access."))
+                addView(actionButton("Retry") { loadPersonalBests(course, force = true) })
+            }, cardParams())
+            !matching || analyticsRows == null -> page.addView(card().apply { addView(body("Loading personal bests…")) }, cardParams())
+            visible.isEmpty() -> page.addView(card().apply {
+                addView(body(if (rows.isEmpty()) "No personal bests recorded for this course." else "No personal bests match these filters."))
+            }, cardParams())
+        }
+        visible.forEach { best ->
+            val label = "${best.distance} $course · ${analyticsStrokeLabel(best.stroke)}"
+            page.addView(calendarEntry(R.drawable.ic_nav_analytics, label,
+                listOfNotNull(raceTime(best.durationMs), best.achievedAt).joinToString(" · ")).apply {
+                isFocusable = true
+                setOnClickListener { openBestProgression(best, course) }
+            }, cardParams())
+        }
+        loadPersonalBests(course)
+    }
+
+    private fun loadPersonalBests(course: String, force: Boolean = false) {
+        val site = secretStore.endpoint() ?: return
+        val token = secretStore.token() ?: return
+        val query = AnalyticsQuery(site, token, course)
+        if (!force && analyticsQuery == query && (analyticsRows != null || analyticsLoading || analyticsError)) return
+        if (analyticsQuery != query) analyticsRows = null
+        analyticsQuery = query
+        analyticsLoading = true
+        analyticsError = false
+        val request = ++analyticsRequestId
+        lifecycleScope.launch {
+            try {
+                val rows = parsePersonalBests(appApi.get(site, token, "personal-bests?course=$course"), "personal_bests", course)
+                if (request == analyticsRequestId && isCurrentConnection(site, token)) analyticsRows = rows
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (request == analyticsRequestId && isCurrentConnection(site, token)) analyticsError = true
+            } finally {
+                if (request == analyticsRequestId && isCurrentConnection(site, token)) {
+                    analyticsLoading = false
+                    if (currentTab == Tab.ANALYTICS) renderAnalytics()
+                    updateRefreshIndicator()
+                }
+            }
+        }
+    }
+
+    private fun openBestProgression(best: PersonalBest, course: String) {
+        val stroke = if (best.stroke in setOf("FR", "BR", "BACK", "FLY", "MIXED")) "&stroke=${best.stroke}" else ""
+        val path = "progression?distance=${best.distance}&course=$course$stroke"
+        readOwnerObject(path, "Personal best progression") { data, site, token ->
+            val rows = parsePersonalBests(data.toString(), "progression", course)
+            val fields = card()
+            fields.addView(title("${best.distance} $course · ${analyticsStrokeLabel(best.stroke)}"))
+            fields.addView(body("Personal best: ${raceTime(best.durationMs)}"))
+            val dialog = AlertDialog.Builder(this).setTitle("Personal best progression")
+                .setView(ScrollView(this).apply { addView(fields) }).setPositiveButton("Close", null).show()
+            fun openSource(id: Long) {
+                if (!isCurrentConnection(site, token)) return
+                dialog.dismiss()
+                readOwnerObject("workouts/$id", "Recorded workout") { workout, _, _ ->
+                    DashboardResponseParser.parseWorkoutRows(
+                        JsonArray(listOf(workout)), dashboard?.zone ?: ZoneId.systemDefault(),
+                    ).firstOrNull()?.let(::openWorkoutDetails)
+                }
+            }
+            best.workoutId?.let { id -> fields.addView(actionButton("Open personal best workout") { openSource(id) }) }
+            if (rows.isEmpty()) fields.addView(body("No progression entries are available."))
+            rows.forEach { row ->
+                val label = listOfNotNull(raceTime(row.durationMs), row.achievedAt).joinToString(" · ")
+                val id = row.workoutId
+                if (id != null) fields.addView(outlinedButton(label) { openSource(id) })
+                else fields.addView(body(label))
+            }
+        }
     }
 
     private fun renderSettings() {
@@ -4952,6 +5125,7 @@ class MainActivity : ComponentActivity() {
             Tab.HOME to ("Home" to R.drawable.ic_nav_home),
             Tab.CALENDAR to ("Calendar" to R.drawable.ic_nav_calendar),
             Tab.WORKOUTS to ("Workouts" to R.drawable.ic_nav_workouts),
+            Tab.ANALYTICS to ("Analytics" to R.drawable.ic_nav_analytics),
             Tab.SETTINGS to ("Settings" to R.drawable.ic_nav_settings),
         ).forEach { (tab, item) ->
             val (label, icon) = item
@@ -5160,7 +5334,7 @@ class MainActivity : ComponentActivity() {
         swipeRefreshLayout?.isRefreshing = dashboardLoading ||
             (currentTab == Tab.CALENDAR && calendarLoadingRange != null) ||
             (currentTab == Tab.WORKOUTS && workoutListLoading) ||
-            (currentTab == Tab.GOALS && goalsLoading) ||
+            (currentTab == Tab.GOALS && goalsLoading) || (currentTab == Tab.ANALYTICS && analyticsLoading) ||
             ((currentTab == Tab.EVENTS || currentTab == Tab.HOME) && eventLoading)
     }
 
@@ -5176,6 +5350,7 @@ class MainActivity : ComponentActivity() {
             Tab.SETTINGS -> renderSettings()
             Tab.UPLOAD -> renderUploadWorkout()
             Tab.GOALS -> renderGoals()
+            Tab.ANALYTICS -> renderAnalytics()
             Tab.EVENTS -> renderEvents()
         }
     }
@@ -5230,6 +5405,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshVisibleData() {
+        if (currentTab == Tab.ANALYTICS) {
+            loadPersonalBests(analyticsCourse ?: dashboard?.units?.swimCourse?.takeIf { it == "m" || it == "yd" } ?: "m", force = true)
+            updateRefreshIndicator()
+            return
+        }
         if (currentTab == Tab.EVENTS || currentTab == Tab.HOME) loadEvents(force = true)
         if (!secretStore.isAppToken()) {
             updateRefreshIndicator()
@@ -5714,6 +5894,14 @@ class MainActivity : ComponentActivity() {
 
     private fun disconnectAccount() {
         clearSyncHealth()
+        analyticsRequestId++
+        analyticsQuery = null
+        analyticsRows = null
+        analyticsCourse = null
+        analyticsStroke = null
+        analyticsDistance = null
+        analyticsLoading = false
+        analyticsError = false
         calendarClipboard = null
         eventRows = null
         eventAccount = null
@@ -5964,7 +6152,7 @@ class MainActivity : ComponentActivity() {
         else -> value
     }
 
-    private enum class Tab { HOME, CALENDAR, WORKOUTS, SETTINGS, UPLOAD, GOALS, EVENTS }
+    private enum class Tab { HOME, CALENDAR, WORKOUTS, SETTINGS, UPLOAD, GOALS, EVENTS, ANALYTICS }
     companion object {
         private const val PROVIDER_PACKAGE = "com.google.android.apps.healthdata"
         private const val PREFS = "client_settings"
