@@ -43,33 +43,35 @@ import kotlinx.serialization.json.jsonPrimitive
 
 /** Writes swimmer-owned plugin workouts to Health Connect. It never imports Health Connect records. */
 class HealthConnectExportWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result = try {
-        val store = SecretStore(applicationContext)
-        val site = store.endpoint() ?: return Result.success()
-        val token = store.token() ?: return Result.success()
-        val accountKey = store.workoutUploadAccountKey() ?: return Result.success()
-        if (!store.isAppToken() || !applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(EXPORT_ENABLED, false)) return Result.success()
-        val client = HealthConnectClient.getOrCreate(applicationContext)
-        val granted = client.permissionController.getGrantedPermissions()
-        // Keep this WorkRequest enqueued while permission is missing. In particular, a
-        // one-time historical range export cannot be reconstructed from the change cursor.
-        if (!granted.containsAll(HealthConnectExportPermissions.required)) return Result.retry()
-        if (HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND !in granted) return Result.retry()
-        val api = AppApiClient()
-        val locationReadAllowed = "location:read" in store.appScopes()
-        val pendingRetry = exportPending(api, client, site, token, accountKey, granted, locationReadAllowed)
-        if (inputData.getBoolean(INPUT_PENDING_ONLY, false)) return if (pendingRetry) Result.retry() else Result.success()
-        val inputId = inputData.getLong(INPUT_WORKOUT_ID, 0L)
-        when {
-            inputId > 0 -> exportOne(api, client, site, token, accountKey, inputId, granted, locationReadAllowed)
-            inputData.getString(INPUT_DATE_FROM) != null -> exportRange(api, client, site, token, accountKey, granted, locationReadAllowed)
-            else -> exportChanges(api, client, site, token, accountKey, granted, locationReadAllowed)
+    override suspend fun doWork(): Result {
+        return try {
+            val store = SecretStore(applicationContext)
+            val site = store.endpoint() ?: return Result.success()
+            val token = store.token() ?: return Result.success()
+            val accountKey = store.workoutUploadAccountKey() ?: return Result.success()
+            if (!store.isAppToken() || !applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(EXPORT_ENABLED, false)) return Result.success()
+            val client = HealthConnectClient.getOrCreate(applicationContext)
+            val granted = client.permissionController.getGrantedPermissions()
+            // Keep this WorkRequest enqueued while permission is missing. In particular, a
+            // one-time historical range export cannot be reconstructed from the change cursor.
+            if (!granted.containsAll(HealthConnectExportPermissions.required)) return Result.retry()
+            if (HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND !in granted) return Result.retry()
+            val api = AppApiClient()
+            val locationReadAllowed = "location:read" in store.appScopes()
+            val pendingRetry = exportPending(api, client, site, token, accountKey, granted, locationReadAllowed)
+            if (inputData.getBoolean(INPUT_PENDING_ONLY, false)) return if (pendingRetry) Result.retry() else Result.success()
+            val inputId = inputData.getLong(INPUT_WORKOUT_ID, 0L)
+            when {
+                inputId > 0 -> exportOne(api, client, site, token, accountKey, inputId, granted, locationReadAllowed)
+                inputData.getString(INPUT_DATE_FROM) != null -> exportRange(api, client, site, token, accountKey, granted, locationReadAllowed)
+                else -> exportChanges(api, client, site, token, accountKey, granted, locationReadAllowed)
+            }
+            if (pendingRetry) Result.retry() else Result.success()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            Result.retry()
         }
-        if (pendingRetry) Result.retry() else Result.success()
-    } catch (cancelled: kotlinx.coroutines.CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        Result.retry()
     }
 
     private suspend fun exportRange(api: AppApiClient, hc: HealthConnectClient, site: String, token: String, accountKey: String, granted: Set<String>, locationReadAllowed: Boolean) {
@@ -81,7 +83,7 @@ class HealthConnectExportWorker(context: Context, params: WorkerParameters) : Co
         do {
             val root = api.get(site, token, "workouts?include_land=1&date_from=$from&date_to=$to&per_page=100&page=$page").rootObject()
             val rows = root.array("workouts")
-            for (summary in rows) {
+            for (summary in rows.objects()) {
                 val id = summary.long("id") ?: continue
                 if (summary.string("source_type") == "health_connect") continue
                 exportOne(api, hc, site, token, accountKey, id, granted, locationReadAllowed)
@@ -112,7 +114,7 @@ class HealthConnectExportWorker(context: Context, params: WorkerParameters) : Co
                 prefs.edit().putString(CURSOR_TIME, cursor).putLong(CURSOR_ID, afterId).apply()
                 return
             }
-            for (summary in rows) {
+            for (summary in rows.objects()) {
                 val id = summary.long("id") ?: continue
                 if (summary.string("source_type") != "health_connect") exportOne(api, hc, site, token, accountKey, id, granted, locationReadAllowed)
                 val changed = summary.string("updated_at_gmt")?.let(::parseUtcServerTime) ?: continue
@@ -519,7 +521,7 @@ class HealthConnectExportWorker(context: Context, params: WorkerParameters) : Co
         val identity = listOfNotNull(cleanManufacturer, cleanModel).joinToString(" ").lowercase()
         val type = when {
             "chest strap" in identity || "hrm-" in identity -> Device.TYPE_CHEST_STRAP
-            "goggle" in identity || "form" == cleanManufacturer?.lowercase() || "form swim" in identity -> Device.TYPE_GLASSES
+            "goggle" in identity || "form" == cleanManufacturer?.lowercase() || "form swim" in identity -> Device.TYPE_UNKNOWN
             "watch" in identity || listOf("fenix", "forerunner", "enduro", "vivoactive", "vívoactive", "instinct", "venu").any(identity::contains) -> Device.TYPE_WATCH
             "phone" in identity || "iphone" in identity || "pixel" in identity -> Device.TYPE_PHONE
             "ring" in identity -> Device.TYPE_RING
