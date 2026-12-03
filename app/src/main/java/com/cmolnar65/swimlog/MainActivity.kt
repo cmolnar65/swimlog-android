@@ -31,6 +31,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.HealthConnectFeatures
@@ -83,6 +84,9 @@ import com.cmolnar65.swimlog.cache.DashboardSnapshot
 import com.cmolnar65.swimlog.cache.WorkoutListSnapshot
 import com.cmolnar65.swimlog.security.SecretStore
 import com.cmolnar65.swimlog.sync.HealthConnectPermissions
+import com.cmolnar65.swimlog.sync.HealthConnectExportPermissions
+import com.cmolnar65.swimlog.sync.HealthConnectExportStateStore
+import com.cmolnar65.swimlog.sync.HealthConnectExportWorker
 import com.cmolnar65.swimlog.sync.HealthReader
 import com.cmolnar65.swimlog.sync.SyncEngine
 import com.cmolnar65.swimlog.sync.SyncFailureMessage
@@ -249,6 +253,42 @@ class MainActivity : ComponentActivity() {
     }
 
     private val healthPermissions = HealthConnectPermissions.reads
+    private val exportRequiredPermissions = HealthConnectExportPermissions.required
+    private val exportDataPermissions = HealthConnectExportPermissions.requested
+    private var pendingHealthConnectExportSetup = false
+    private var pendingOptionalExportPermissionRecovery = false
+    private val exportPermissionLauncher = registerForActivityResult(
+        PermissionController.createRequestPermissionResultContract(),
+    ) { _ ->
+        lifecycleScope.launch {
+            val grantedNow = runCatching { HealthConnectClient.getOrCreate(this@MainActivity).permissionController.getGrantedPermissions() }.getOrDefault(emptySet())
+            if (pendingOptionalExportPermissionRecovery) {
+                pendingOptionalExportPermissionRecovery = false
+                if (healthConnectExportEnabled()) {
+                    HealthConnectExportWorker.enqueuePending(this@MainActivity)
+                    statusText = when {
+                        !grantedNow.containsAll(exportRequiredPermissions) -> "Exercise and distance permissions are required. Pending exports will retry when access is restored."
+                        HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND !in grantedNow -> {
+                            pendingOptionalExportPermissionRecovery = true
+                            requestBackgroundPermission()
+                            "Background read access is required for queued export checks."
+                        }
+                        grantedNow.containsAll(HealthConnectExportPermissions.optional) ->
+                        "Optional permissions are ready. Retrying pending workout details."
+                        else -> "The workout export remains active. Optional details stay pending until their permissions are granted."
+                    }
+                }
+            } else if (!grantedNow.containsAll(exportRequiredPermissions)) {
+                pendingHealthConnectExportSetup = false
+                statusText = "Health Connect exercise and distance access is required. Export was not enabled."
+            } else if (HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND in grantedNow) enableHealthConnectExport()
+            else {
+                pendingHealthConnectExportSetup = true
+                requestBackgroundPermission()
+            }
+        }
+        refreshCurrentScreen()
+    }
     private val readPermissionLauncher = registerForActivityResult(
         PermissionController.createRequestPermissionResultContract(),
     ) { granted ->
@@ -261,12 +301,29 @@ class MainActivity : ComponentActivity() {
     private val backgroundPermissionLauncher = registerForActivityResult(
         PermissionController.createRequestPermissionResultContract(),
     ) { granted ->
-        if (HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND in granted) {
-            enableBackgroundSync()
-            statusText = "Background sync is on. Android may defer scheduled work."
+        if (pendingOptionalExportPermissionRecovery) {
+            pendingOptionalExportPermissionRecovery = false
+            if (HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND in granted) {
+                HealthConnectExportWorker.enqueuePending(this)
+                statusText = "Background access is ready. Retrying pending workout details."
+            } else {
+                statusText = "Pending exports remain queued until background access is restored."
+            }
+        } else if (HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND in granted) {
+            if (pendingHealthConnectExportSetup) {
+                enableHealthConnectExport()
+            } else {
+                enableBackgroundSync()
+                statusText = "Background sync is on. Android may defer scheduled work."
+            }
         } else {
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(HC_BACKGROUND, false).apply()
-            statusText = "Background access was not granted. Sync now remains available while the app is open."
+            if (pendingHealthConnectExportSetup) {
+                pendingHealthConnectExportSetup = false
+                statusText = "Background read access is required to check for duplicate workouts before exporting. Export was not enabled."
+            } else {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(HC_BACKGROUND, false).apply()
+                statusText = "Background access was not granted. Sync now remains available while the app is open."
+            }
         }
         refreshCurrentScreen()
     }
@@ -280,6 +337,7 @@ class MainActivity : ComponentActivity() {
     private var statusText: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         workoutDetailBackCallback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() = closeWorkoutDetails()
@@ -310,6 +368,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (healthConnectExportEnabled() && secretStore.isAppToken()) {
+            HealthConnectExportWorker.enqueuePending(this)
+            if (currentTab == Tab.SETTINGS || selectedWorkout != null) refreshCurrentScreen()
+        }
         refreshStaleScreenData()
         if (currentTab == Tab.UPLOAD) {
             uploadQueueLoaded = false
@@ -1385,10 +1447,43 @@ class MainActivity : ComponentActivity() {
             hc.addView(sectionLabel("LAST SYNC"))
             hc.addView(body(summary))
         }
-        hc.addView(body("Health Connect upload permission is requested only when you enable sync. Android then lets you choose which data types Swim Log can read."))
+        hc.addView(body("Health Connect sync imports the data types you allow into Swim Log. Workout export is separate and writes swims and other workouts available to your account after checking for duplicates."))
         hc.addView(toggleRow("Enable Health Connect sync", healthConnectEnabled(), enabled = true) { checked ->
             setHealthConnectEnabled(checked)
         })
+        hc.addView(body("Send workouts saved in Swim Log to Health Connect. Swim Log checks for matching sessions from other apps and skips workouts originally imported from Health Connect. Heart-rate samples, calorie totals, and GPS routes are sent when available. If optional access is denied or revoked, the base workout can still be sent; the optional item stays pending and can be retried after access is restored."))
+        hc.addView(toggleRow("Send Swim Log workouts to Health Connect", healthConnectExportEnabled(), enabled = secretStore.isAppToken()) { checked ->
+            setHealthConnectExportEnabled(checked)
+        })
+        if (healthConnectExportEnabled()) {
+            hc.addView(actionButton("Check Swim Log for new workouts") {
+                HealthConnectExportWorker.enqueueRecent(this)
+                statusText = "Checking Swim Log for new workouts to send."
+                refreshCurrentScreen()
+            })
+            hc.addView(actionButton("Send workouts from a previous period") { selectHealthConnectExportRange() })
+            val accountKey = secretStore.workoutUploadAccountKey()
+            val exportStatuses = accountKey?.let { HealthConnectExportStateStore.forAccount(this, it) }.orEmpty()
+            if (exportStatuses.isNotEmpty()) {
+                hc.addView(sectionLabel("RECENT HEALTH CONNECT EXPORTS"))
+                val pending = exportStatuses.count { it.hasPendingOptional }
+                hc.addView(body(if (pending == 0) "No workouts or optional details are waiting for access or retry." else "$pending workout${if (pending == 1) " is" else "s are"} waiting for access or retry."))
+                exportStatuses.take(12).forEach { exportStatus ->
+                    hc.addView(card().apply {
+                        addView(title(exportStatus.label))
+                        addView(body("Workout: ${exportStatusLabel(exportStatus.workout)}"))
+                        addView(body("Heart rate: ${exportStatusLabel(exportStatus.heartRate)} · Calories: ${exportStatusLabel(exportStatus.calories)} · Route: ${exportStatusLabel(exportStatus.route)}"))
+                        when {
+                            exportStatus.route == HealthConnectExportStateStore.SWIMLOG_PERMISSION_REQUIRED ->
+                                addView(actionButton("Grant Swim Log route access") { startAuthorizationForScope("location:read") })
+                            exportStatus.hasPendingOptional -> addView(actionButton("Review permissions and retry") { requestOptionalExportPermissions() })
+                            exportStatus.workout == HealthConnectExportStateStore.RETRYING ->
+                                addView(actionButton("Retry export") { HealthConnectExportWorker.enqueueWorkout(this@MainActivity, exportStatus.workoutId) })
+                        }
+                    }, cardParams())
+                }
+            }
+        }
         hc.addView(toggleRow("Allow background sync", backgroundSyncEnabled(), enabled = secretStore.hasHealthConnectScope()) { checked ->
             if (checked) requestBackgroundPermission() else {
                 SyncWorker.cancel(this)
@@ -2570,6 +2665,27 @@ class MainActivity : ComponentActivity() {
             workout.maxCadence?.let { addView(body("Maximum cadence: ${it.toInt()}")) }
         }, cardParams())
         page.addView(workoutActionsMenu(workout), cardParams())
+        if (healthConnectExportEnabled()) {
+            val accountKey = secretStore.workoutUploadAccountKey()
+            val exportStatus = accountKey?.let { HealthConnectExportStateStore.get(this, it, workout.id) }
+            page.addView(card().apply {
+                addView(sectionLabel("HEALTH CONNECT EXPORT"))
+                if (exportStatus == null) {
+                    addView(body("This workout has not been checked for export on this device yet."))
+                    addView(actionButton("Send to Health Connect") { HealthConnectExportWorker.enqueueWorkout(this@MainActivity, workout.id) })
+                } else {
+                    addView(body("Workout: ${exportStatusLabel(exportStatus.workout)}"))
+                    addView(body("Heart rate: ${exportStatusLabel(exportStatus.heartRate)} · Calories: ${exportStatusLabel(exportStatus.calories)} · Route: ${exportStatusLabel(exportStatus.route)}"))
+                    when {
+                        exportStatus.route == HealthConnectExportStateStore.SWIMLOG_PERMISSION_REQUIRED ->
+                            addView(actionButton("Grant Swim Log route access") { startAuthorizationForScope("location:read") })
+                        exportStatus.hasPendingOptional -> addView(actionButton("Review permissions and retry") { requestOptionalExportPermissions() })
+                        exportStatus.workout == HealthConnectExportStateStore.RETRYING ->
+                            addView(actionButton("Retry export") { HealthConnectExportWorker.enqueueWorkout(this@MainActivity, workout.id) })
+                    }
+                }
+            }, cardParams())
+        }
         when {
             workoutDetailLoading -> page.addView(card().apply { addView(title("Loading workout details…")) }, cardParams())
             workoutDetailError != null -> page.addView(card().apply {
@@ -6526,6 +6642,7 @@ class MainActivity : ComponentActivity() {
             statusText = when (incrementalScope) {
                 "health_connect:write" -> "Approve Health Connect upload in your browser to keep this account connection."
                 "health:write" -> "Approve manual health entries in your browser to keep this account connection."
+                "location:read" -> "Approve precise workout route access for Health Connect export."
                 else -> "Sign in to Swim Log in your browser and authorize the app."
             }
             refreshCurrentScreen()
@@ -6644,6 +6761,9 @@ class MainActivity : ComponentActivity() {
                             manualHealthRange = null
                             manualHealthFetchedAt = 0L
                             statusText = "Manual health entries are authorized."
+                        } else if (incrementalScope == "location:read") {
+                            HealthConnectExportWorker.enqueuePending(this@MainActivity)
+                            statusText = "Swim Log route access is authorized. Retrying pending workout routes."
                         } else {
                             statusText = "Swim Log account connected. Health Connect sync remains off until you enable it."
                         }
@@ -6697,6 +6817,116 @@ class MainActivity : ComponentActivity() {
         requestReadPermissions()
     }
 
+    private fun setHealthConnectExportEnabled(enabled: Boolean) {
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        if (!enabled) {
+            pendingHealthConnectExportSetup = false
+            pendingOptionalExportPermissionRecovery = false
+            prefs.edit().putBoolean(HC_EXPORT_ENABLED, false).apply()
+            HealthConnectExportWorker.cancel(this)
+            statusText = "Sending Swim Log workouts to Health Connect is off."
+            refreshCurrentScreen()
+            return
+        }
+        if (!secretStore.isAppToken()) {
+            statusText = "Connect to Swim Log before sending workouts to Health Connect."
+            refreshCurrentScreen()
+            return
+        }
+        lifecycleScope.launch {
+            val sdk = HealthConnectClient.getSdkStatus(this@MainActivity, PROVIDER_PACKAGE)
+            if (sdk != HealthConnectClient.SDK_AVAILABLE) {
+                statusText = "Health Connect is unavailable. Install or update it, then try again."
+                refreshCurrentScreen()
+                return@launch
+            }
+            val client = HealthConnectClient.getOrCreate(this@MainActivity)
+            val granted = client.permissionController.getGrantedPermissions()
+            if (granted.containsAll(exportRequiredPermissions) && granted.containsAll(exportDataPermissions)) {
+                if (HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND in granted) enableHealthConnectExport()
+                else {
+                    pendingHealthConnectExportSetup = true
+                    requestBackgroundPermission()
+                }
+            } else exportPermissionLauncher.launch(exportDataPermissions - granted)
+        }
+    }
+
+    private fun requestOptionalExportPermissions() {
+        if (!healthConnectExportEnabled()) return
+        lifecycleScope.launch {
+            val sdk = HealthConnectClient.getSdkStatus(this@MainActivity, PROVIDER_PACKAGE)
+            if (sdk != HealthConnectClient.SDK_AVAILABLE) {
+                statusText = "Health Connect is unavailable. Pending optional workout details will remain queued."
+                refreshCurrentScreen()
+                return@launch
+            }
+            val client = HealthConnectClient.getOrCreate(this@MainActivity)
+            val granted = client.permissionController.getGrantedPermissions()
+            val missing = exportDataPermissions - granted
+            if (missing.isNotEmpty()) {
+                pendingOptionalExportPermissionRecovery = true
+                exportPermissionLauncher.launch(missing)
+            } else if (HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND !in granted) {
+                pendingOptionalExportPermissionRecovery = true
+                requestBackgroundPermission()
+            } else {
+                HealthConnectExportWorker.enqueuePending(this@MainActivity)
+                statusText = "Retrying pending Health Connect workout details."
+                refreshCurrentScreen()
+            }
+        }
+    }
+
+    private fun exportStatusLabel(value: String): String = when (value) {
+        HealthConnectExportStateStore.CHECKING -> "Checking source and permissions"
+        HealthConnectExportStateStore.EXPORTED -> "Sent"
+        HealthConnectExportStateStore.WAITING_PERMISSION -> "Waiting for Health Connect permission"
+        HealthConnectExportStateStore.SWIMLOG_PERMISSION_REQUIRED -> "Swim Log route access needed"
+        HealthConnectExportStateStore.NOT_AVAILABLE -> "Not available in source workout"
+        HealthConnectExportStateStore.DUPLICATE -> "Skipped: matching workout already exists"
+        HealthConnectExportStateStore.HEALTH_CONNECT_SOURCE -> "Skipped: originally from Health Connect"
+        HealthConnectExportStateStore.RETRYING -> "Retry scheduled"
+        HealthConnectExportStateStore.FAILED -> "Needs retry"
+        else -> "Not checked"
+    }
+
+    private fun enableHealthConnectExport() {
+        pendingHealthConnectExportSetup = false
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(HC_EXPORT_ENABLED, true).apply()
+        HealthConnectExportWorker.schedule(this)
+        HealthConnectExportWorker.enqueueRecent(this)
+        statusText = "Swim Log workouts will be sent to Health Connect. You can choose a prior date range below."
+        refreshCurrentScreen()
+    }
+
+    private fun selectHealthConnectExportRange() {
+        val today = LocalDate.now()
+        val first = today.minusMonths(1)
+        DatePickerDialog(this, { _, year, month, day ->
+            val start = LocalDate.of(year, month + 1, day)
+            DatePickerDialog(this, { _, endYear, endMonth, endDay ->
+                val end = LocalDate.of(endYear, endMonth + 1, endDay)
+                if (end.isBefore(start)) {
+                    statusText = "Choose an end date on or after the start date."
+                } else {
+                    HealthConnectExportWorker.enqueueRange(this, start.toString(), end.toString())
+                    statusText = "Sending Swim Log workouts from $start through $end to Health Connect."
+                }
+                refreshCurrentScreen()
+            }, today.year, today.monthValue - 1, today.dayOfMonth).apply {
+                datePicker.maxDate = System.currentTimeMillis()
+                setTitle("Choose the last workout date")
+            }.show()
+        }, first.year, first.monthValue - 1, first.dayOfMonth).apply {
+            datePicker.maxDate = System.currentTimeMillis()
+            setTitle("Choose the first workout date")
+        }.show()
+    }
+
+    private fun healthConnectExportEnabled(): Boolean =
+        getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(HC_EXPORT_ENABLED, false)
+
     private fun revokeManualHealthAccess() {
         AlertDialog.Builder(this)
             .setTitle("Turn off manual health entries?")
@@ -6729,6 +6959,7 @@ class MainActivity : ComponentActivity() {
 
     private fun disconnectAccount() {
         clearSyncHealth()
+        HealthConnectExportWorker.reset(this)
         analyticsRequestId++
         analyticsQuery = null
         analyticsData = null
@@ -7005,6 +7236,7 @@ class MainActivity : ComponentActivity() {
         private const val PREFS = "client_settings"
         private const val HC_ENABLED = "health_connect_sync_enabled"
         private const val HC_BACKGROUND = "health_connect_background_enabled"
+        private const val HC_EXPORT_ENABLED = "health_connect_export_enabled"
         private const val SHOW_SWIM_ONLY_RECENT = "show_swim_only_recent_workouts"
         private const val NAVY = 0xFF06326E.toInt()
         private const val BLUE = 0xFF0072CF.toInt()

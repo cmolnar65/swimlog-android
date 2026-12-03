@@ -35,6 +35,7 @@ android {
 dependencies {
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("androidx.core:core-ktx:1.16.0")
+    implementation("androidx.core:core-splashscreen:1.2.0")
     implementation("androidx.health.connect:connect-client:1.1.0")
     implementation("androidx.room:room-runtime:2.8.5")
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.2.0")

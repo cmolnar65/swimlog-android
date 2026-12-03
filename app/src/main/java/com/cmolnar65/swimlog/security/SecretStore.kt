@@ -61,7 +61,7 @@ class SecretStore(context: Context) {
     }
 
     fun saveAuthorizationAttemptForScope(state: String, verifier: String, incrementalScope: String?) {
-        require(incrementalScope == null || incrementalScope in setOf("health_connect:write", "health:write"))
+        require(incrementalScope == null || incrementalScope in setOf("health_connect:write", "health:write", "location:read"))
         require(state.matches(Regex("^[A-Za-z0-9_-]{43}$")) && verifier.matches(Regex("^[A-Za-z0-9._~-]{43,128}$"))) {
             "Invalid sign-in state"
         }

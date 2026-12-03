@@ -13,6 +13,7 @@ import com.cmolnar65.swimlog.account.AppApiNetworkException
 import com.cmolnar65.swimlog.account.AppApiRequestException
 import com.cmolnar65.swimlog.account.WorkoutFileUploadStatus
 import com.cmolnar65.swimlog.security.SecretStore
+import com.cmolnar65.swimlog.sync.HealthConnectExportWorker
 
 class WorkoutUploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
@@ -66,10 +67,17 @@ class WorkoutUploadWorker(context: Context, params: WorkerParameters) : Coroutin
                             importedId == null -> "Imported, but the selected location was not assigned. Edit the workout in Swim Log to add it."
                             else -> item.locationName?.let { "Imported to Swim Log at $it." } ?: "Imported to Swim Log."
                         }
-                        WorkoutUploadState.DUPLICATE -> if (item.locationId != null) "This workout was already imported; the selected location was not applied to the existing record." else "This workout was already imported."
+                        WorkoutUploadState.DUPLICATE -> when {
+                            importedId != null -> "This workout was already imported. Its existing record was queued for Health Connect export."
+                            item.locationId != null -> "This workout was already imported; the selected location was not applied, and its existing record could not be identified."
+                            else -> "This workout was already imported, but its existing record could not be identified for Health Connect export."
+                        }
                         WorkoutUploadState.REVIEW_REQUIRED -> item.locationName?.let { "Uploaded for review; location $it will need to be added after review." }
                             ?: "Uploaded; it is waiting for review in Swim Log."
                         else -> null
+                    }
+                    if ((outcome?.status in setOf(WorkoutFileUploadStatus.IMPORTED, WorkoutFileUploadStatus.DUPLICATE) || alreadyImportedId != null) && importedId != null) {
+                        HealthConnectExportWorker.enqueueWorkout(applicationContext, importedId)
                     }
                     queue.finish(item.id, state, message, outcome?.reviewImportId)
                 } catch (network: AppApiNetworkException) {

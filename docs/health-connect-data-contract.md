@@ -1,11 +1,13 @@
-# Health Connect import data contract
+# Health Connect data contract
 
 **Status:** Version 1 contract implemented by the Android test client and the WordPress `develop` receiver. End-to-end real-device acceptance remains pending.
 
-## Flow and permissions
+## Flows and permissions
 
-- One-way flow: Health Connect → Android app → the authenticated owner's private Swim Log account.
-- The app requests read permissions only. It does not write to Health Connect. Readable workout details include laps, segments, speed, active/total calories, elevation gain, floors climbed, walking/running step cadence, cycling cadence, and power where available; routes use Health Connect's separate route-consent flow. Health Connect upload is optional and offered from app Settings.
+- Import flow: Health Connect → Android app → the authenticated owner's private Swim Log account. Import is controlled by **Enable Health Connect sync** and requests Android read permissions for selected data types.
+- Export flow: confirmed Swim Log workout → Android app → the swimmer's Health Connect store. Export is a separate opt-in setting, **Send Swim Log workouts to Health Connect**, with separate Health Connect write permissions. Exercise sessions and distance are the base export; heart rate, total calories, and routes are optional.
+- The user can allow import, export, both, or neither. Permissions are checked again before background work because Android access can be revoked at any time. Missing required export permissions keep work pending. Missing optional permissions do not block a base export; the optional item remains pending for later retry.
+- Importable workout details include laps, segments, speed, active/total calories, elevation gain, floors climbed, walking/running step cadence, cycling cadence, and power where available; imported routes use Health Connect's separate route-consent flow. Exported routes require both Swim Log's `location:read` scope and Health Connect's route-write permission. The current plugin authorization API allows `location:read` during initial optional consent but does not yet support adding it incrementally, so the app token must already carry that scope for route export.
 - Supported workout classifications are pool swimming, open-water swimming, running, treadmill running, walking, cycling, hiking, and indoor rowing. Stationary biking is stored as cycling with an explicit indoor environment; the Health Connect hiking type is stored as hiking, and rowing-machine sessions are stored as indoor rowing. Generic biking does not assume indoor/outdoor based on GPS.
 - Supported private measurements are weight, body composition (weight, body fat, lean body mass), paired blood pressure, and heart-rate samples matched to an imported workout.
 - Exact repeat reads are idempotent. Keep and flag likely cross-source duplicates. Preserve conflicts; never silently merge or replace a record.
@@ -14,6 +16,8 @@
 - Do not infer an activity subtype from GPS presence or absence. Do not invent pool lengths, strokes, splits, moving time, or routes. Bike, run, walk, hike, indoor rowing, and swim remain distinct; land activity totals do not enter swimming analytics.
 - Exercise-session laps are sent with their exact start/end times and optional Health Connect length. Exercise segments retain the Health Connect segment-type integer, recognized label, and interval, including stroke-segment classifications when present. Speed, cadence, and power samples are attached only to exactly one overlapping supported workout from the same Health Connect source. Energy, elevation, and floors are summed only from contained, non-overlapping intervals from that same source; ambiguous overlaps are omitted. These metrics are not inferred from GPS or distance. Step-count totals are not read.
 - Health Connect route data is requested only during a foreground sync. For each route that requires consent, Android may show its route-specific consent dialog; denying a route does not block the workout or other details. Background sync does not prompt for routes and omits them when Android returns `ConsentRequired`.
+
+For export, workouts originally read from Health Connect are never written back. Before inserting another source's workout, Android checks Health Connect for a matching session from Garmin or another app using activity type, timing, and distance; likely matches are skipped. Source/device metadata is preserved when available, and imported workouts are not labeled as actively recorded by Swim Log.
 
 A periodic background sync requires the user to grant Health Connect's separate `READ_HEALTH_DATA_IN_BACKGROUND` permission in addition to each requested data-type read permission. Check that the feature is available and permission remains granted. If unavailable or denied, sync while the app is in the foreground and explain the limitation; do not promise hourly background imports. Android may defer scheduled work.
 
@@ -69,11 +73,19 @@ Send the Health Connect `record_id` and `origin` only in the HTTPS request. The 
 
 HTTP 200 returns an outcome for each record. Current outcomes include `added`, `duplicate`, `conflict`, `retry`, and `rejected`. Retry only transient `retry` outcomes with the same identifiers. Do not retry a conflict using a new identity. Top-level errors include HTTP 400 (invalid contract), 401 (invalid token), 403 (HTTPS required), 409 (conflict), and 413 (request/count limits). Do not log request bodies, bearer headers, measurement values, or heart-rate values.
 
+## Android export to Health Connect
+
+After the plugin confirms an imported workout, Android exports an `ExerciseSessionRecord` and, when distance is available, a `DistanceRecord`. Pool workouts include supported laps and stroke segments. Optional heart-rate samples and calories use their respective Health Connect record types. A route is attached to the session only when its points include valid coordinates and timestamps and both route permissions are available; retained altitude and metric accuracy values are forwarded when present.
+
+Android also discovers workouts created on the Swim Log website using the owner-scoped `GET /health-connect/export-workouts` cursor feed and loads each record through `GET /workouts/{id}`. Historical date ranges are selected separately. If a file-import response identifies a safe duplicate workout ID, Android can queue that existing workout without uploading the file again.
+
+The export worker assigns stable client record IDs and versions, stores per-workout outcomes for the base session, heart rate, calories, and route, and updates those statuses as each record type succeeds. The device retains pending optional work across worker completion and app restarts. When a missing permission becomes available, Android retries the pending item without re-uploading the source file. A denied optional permission therefore does not roll back a successful session/distance export. Likely cross-app matches and Health Connect-origin workouts are recorded as skipped outcomes rather than inserted.
+
 ## Implementation prerequisites and validation status
 
-The WordPress receiver, app API browser consent, incremental Health Connect consent, and PKCE code exchange exist on plugin `develop`. The Android client handles account sign-in, callback state verification, encrypted PKCE state, HTTPS code exchange, Health Connect availability and permission checks, best-effort background scheduling, bounded requests, and receiver duplicate/conflict outcomes. The current dashboard and Settings UI use the private workout, planned-workout, and display-preference routes. The client has not yet passed real-device authorization, account-data loading, preference updates, or Health Connect sync against the installed Swim Log receiver.
+The WordPress receiver, app API browser consent, incremental Health Connect consent, and PKCE code exchange exist on plugin `develop`. The Android client includes account sign-in, callback state verification, encrypted PKCE state, Health Connect import/export permissions, best-effort background scheduling, owner-scoped workout discovery, stable outbound record IDs, and per-workout export status/retry handling. Device acceptance remains in progress; a successful CI build does not establish installation or acceptance on a physical device. The app is not published on Google Play.
 
-The `swimlog-android` repository now contains a minimal native Android client, unit tests, a Gradle wrapper, an APK build script, and an Actions workflow that builds a debug APK artifact. The test APK is for manual installation and is not a Play Store or production release. Unit tests do not replace real-device Health Connect validation. End-to-end validation must use a safe test account with synthetic or non-sensitive records.
+The `swimlog-android` repository contains a native Android client, unit tests, a Gradle wrapper, an APK build script, and an Actions workflow that builds a debug APK artifact. The APK is for manual installation and is not a Play Store or production release. Unit tests do not replace real-device Health Connect validation. End-to-end validation must use a safe test account with synthetic or non-sensitive records.
 
 Official Android references:
 - [Read Health Connect data, including background and history access](https://developer.android.com/health-and-fitness/health-connect/read-data)

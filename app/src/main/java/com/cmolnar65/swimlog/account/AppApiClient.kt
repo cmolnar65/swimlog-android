@@ -41,7 +41,7 @@ internal object AppApiAuthorizationProtocol {
     }
 
     fun createRequestForScope(site: String, incrementalScope: String?, random: SecureRandom = SecureRandom()): AppAuthorizationRequest {
-        require(incrementalScope == null || incrementalScope in setOf("health_connect:write", "health:write"))
+        require(incrementalScope == null || incrementalScope in setOf("health_connect:write", "health:write", "location:read"))
         val origin = SwimLogSite.normalize(site)
         val verifier = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(random::nextBytes))
         val state = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(random::nextBytes))
@@ -138,7 +138,10 @@ internal class AppApiClient(private val open: (URL) -> HttpURLConnection = { it.
         val data = root["data"]?.let { runCatching { it.jsonObject }.getOrNull() } ?: root
         return when (data["status"]?.toString()?.trim('"')) {
             "imported" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.IMPORTED, data["workout_id"]?.toString()?.toLongOrNull())
-            "duplicate" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.DUPLICATE)
+            "duplicate" -> WorkoutFileUploadResult(
+                WorkoutFileUploadStatus.DUPLICATE,
+                workoutId = data["workout_id"]?.toString()?.toLongOrNull()?.takeIf { it > 0 },
+            )
             "review_required" -> WorkoutFileUploadResult(WorkoutFileUploadStatus.REVIEW_REQUIRED, reviewImportId = data["import_id"]?.toString()?.toLongOrNull())
             else -> throw AppApiRequestException()
         }

@@ -40,11 +40,14 @@ class HealthPrivacyActivity : Activity() {
                 "walking/running step cadence, cycling cadence and power, weight, body fat, lean body mass, and blood pressure. " +
                 "It can also read workout laps and segments. Route points are requested separately for each workout " +
                 "in the foreground and are sent only when you grant route access. " +
-                "It sends selected records to the HTTPS Swim Log account you authorize in your browser. " +
+                "It sends selected Health Connect records to the HTTPS Swim Log account you authorize in your browser. " +
                 "The owner-scoped app token and short-lived sign-in proof are stored encrypted on this " +
                 "device and are not included in backups or logs. The app never collects your WordPress " +
-                "password. Health values are not written to app logs. The app does not " +
-                "write to Health Connect or sync records older than 30 days. " +
+                "password. Health values are not written to app logs. If you enable workout export, " +
+                "the app can write workouts available in your Swim Log account to Health Connect. If you grant the optional write permissions, " +
+                "it can also include recorded heart-rate samples, total calories, and saved GPS route points when available. " +
+                "It preserves the original device manufacturer and model when Swim Log has them, checks for matching workouts from other apps, skips workouts whose source is Health Connect, " +
+                "and sends older workouts only for the date range you select. " +
                 "Swim Log stores imported measurements privately for the account that owns the token."
     }
 }
